@@ -7,7 +7,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from config import TT_DIR, VPN_TOML, HOSTS_TOML, CREDS_TOML, logger
+from config import TT_DIR, VPN_TOML, HOSTS_TOML, CREDS_TOML, PLACEHOLDER_USER, logger
 import config
 
 # Serialises read-modify-write of credentials.toml across request threads.
@@ -22,9 +22,9 @@ USERNAME_RE = re.compile(r'^[a-zA-Z0-9_\-]{1,64}$')
 # (an empty file and `client = []` both fail to parse). With the panel behind
 # the endpoint's reverse proxy that would take the panel down together with
 # the VPN the moment the last user is removed. So an empty user list is
-# written as one placeholder client whose password is random and discarded:
-# nobody can authenticate as it, and the panel never shows it.
-PLACEHOLDER_USER = "__no_users__"
+# written as one placeholder client (PLACEHOLDER_USER, defined in config)
+# whose password is random and discarded: nobody can authenticate as it, and
+# the panel never shows it.
 
 
 def placeholder_client_toml():

@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 
 from config import (
-    METRICS_URL, CLIENTS_URL, COLLECT_INTERVAL, LOG_FILE,
+    METRICS_URL, CLIENTS_URL, COLLECT_INTERVAL, LOG_FILE, PLACEHOLDER_USER,
     _shutdown_event, logger,
 )
 from database import get_db, cleanup_old_data
@@ -80,6 +80,10 @@ def fetch_client_stats():
     if not isinstance(data, list):
         logger.warning("/clients did not return a JSON array")
         return None
+    # The placeholder is not a user; dropping it here keeps it out of both the
+    # live table and the stored per-user history.
+    data = [e for e in data
+            if not (isinstance(e, dict) and e.get("username") == PLACEHOLDER_USER)]
     if _clients_available is not True:
         logger.info("Per-user metrics available: tracking %d client(s)", len(data))
     _clients_available = True

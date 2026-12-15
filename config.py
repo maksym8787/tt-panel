@@ -14,6 +14,12 @@ TT_DIR = Path(os.environ.get("TT_DIR", "/opt/trusttunnel"))
 VPN_TOML = TT_DIR / "vpn.toml"
 HOSTS_TOML = TT_DIR / "hosts.toml"
 CREDS_TOML = TT_DIR / "credentials.toml"
+# The endpoint refuses to start on a credentials file with no [[client]] at all,
+# so an empty user list is written as this one placeholder (random password,
+# nobody can log in as it). It must never surface as a user anywhere: not in
+# the user list, and not in per-user traffic either, where the minutes between
+# a fresh install and the first real user would otherwise show it for a day.
+PLACEHOLDER_USER = "__no_users__"
 RULES_TOML = TT_DIR / "rules.toml"
 CERTS_DIR = TT_DIR / "certs"
 LOG_FILE = Path(os.environ.get("TT_LOG_FILE", "/var/log/trusttunnel.log"))

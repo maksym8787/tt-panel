@@ -6,7 +6,7 @@ from fastapi import Request
 
 from auth import require_auth
 from collector import fetch_live_metrics, fetch_client_stats, clients_available
-from config import STATS_DB, LOG_FILE
+from config import STATS_DB, LOG_FILE, PLACEHOLDER_USER
 from database import get_db
 from network import rdns_lookup_cached, enrich_with_geo
 from services import (
@@ -343,9 +343,9 @@ async def monitoring_per_user(request: Request, hours: int = 24):
                        SUM(inbound_bytes), SUM(outbound_bytes),
                        MAX(sessions_max), MAX(last_seen)
                 FROM client_usage_hourly
-                WHERE hour_ts >= ?
+                WHERE hour_ts >= ? AND username != ?
                 GROUP BY username
-            """, (since,))
+            """, (since, PLACEHOLDER_USER))
             return {r[0]: {"down": r[1] or 0, "up": r[2] or 0,
                            "peak_sessions": r[3] or 0, "last_seen": r[4] or 0}
                     for r in c.fetchall()}
