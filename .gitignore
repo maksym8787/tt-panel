@@ -12,3 +12,4 @@ tt-client-panel/net_history.json
 tt-client-panel/venv/
 .DS_Store
 **/.DS_Store
+.pytest_cache/

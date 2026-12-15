@@ -80,34 +80,64 @@ def _rdns_bg_worker():
         rdns_lookup(ip + ":0")
 
 
-_geo_cache = {}
-GEO_TTL = 86400
-_geo_lock = threading.Lock()
+# ── Geolocation from a local database ──────────────────────────
+#
+# Client IPs never leave the server: city and ISP come from DB-IP's free
+# "Lite" databases (CC BY 4.0, https://db-ip.com), refreshed monthly in the
+# background. Until the first download finishes, locations are simply empty.
 
-# Geolocation sends VPN client IPs to a third party. It can be turned off
-# (TT_GEO_LOOKUP=0) or pointed at a self-hosted/HTTPS instance (TT_GEO_BASE).
+import gzip
 import os as _os
-GEO_BASE = _os.environ.get("TT_GEO_BASE", "http://ip-api.com").rstrip("/")
-_GEO_FIELDS = "status,country,countryCode,city,isp,org,query"
+import shutil as _shutil
+from datetime import date as _date, timedelta as _td
+
+GEO_REFRESH_DAYS = 32
+_GEO_FILES = {"city": "dbip-city-lite", "asn": "dbip-asn-lite"}
+_GEO_URL = "https://download.db-ip.com/free/%s-%s.mmdb.gz"
+_geo_readers = {}
+_geo_lock = threading.Lock()
+_geo_update_lock = threading.Lock()
+_geo_cache = {}
+GEO_CACHE_MAX = 2000
 _EMPTY_GEO = {"country": "", "cc": "", "flag": "", "city": "", "isp": ""}
-_geo_warned = False
+_LOCAL_GEO = {"country": "Local", "cc": "", "flag": "", "city": "", "isp": ""}
 
 
 def _geo_enabled() -> bool:
-    global _geo_warned
     import config
-    if not getattr(config, "GEO_LOOKUP_ENABLED", True):
-        return False
-    if not _geo_warned:
-        _geo_warned = True
-        if GEO_BASE.startswith("http://"):
-            logger.warning(
-                "Geolocation is enabled and sends client IPs to %s over plaintext HTTP. "
-                "Set TT_GEO_LOOKUP=0 to disable it, or TT_GEO_BASE to an HTTPS/self-hosted provider.",
-                GEO_BASE)
-        else:
-            logger.info("Geolocation provider: %s", GEO_BASE)
-    return True
+    return bool(getattr(config, "GEO_LOOKUP_ENABLED", True))
+
+
+def _geo_path(kind):
+    import config
+    return config.GEO_DIR / ("%s.mmdb" % kind)
+
+
+def _reader(kind):
+    """Open (or reopen after an update) one database; None if unavailable."""
+    path = _geo_path(kind)
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    with _geo_lock:
+        cur = _geo_readers.get(kind)
+        if cur and cur[1] == mtime:
+            return cur[0]
+        try:
+            import maxminddb
+            rd = maxminddb.open_database(str(path), maxminddb.MODE_MMAP)
+        except Exception as e:
+            logger.warning("Geo database %s unusable: %s", path.name, e)
+            return None
+        if cur:
+            try:
+                cur[0].close()
+            except Exception:
+                pass
+        _geo_readers[kind] = (rd, mtime)
+        _geo_cache.clear()
+        return rd
 
 
 def _cc_to_flag(cc: str) -> str:
@@ -117,128 +147,135 @@ def _cc_to_flag(cc: str) -> str:
 
 
 def _is_private(ip: str) -> bool:
-    if not ip:
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
         return True
-    if ip.startswith(("10.", "192.168.", "127.", "169.254.", "fc", "fd")) or ip == "::1":
-        return True
-    if ip.startswith("172."):
-        parts = ip.split(".")
-        if len(parts) >= 2:
-            try:
-                return 16 <= int(parts[1]) <= 31
-            except ValueError:
-                pass
-    return False
+    return a.is_private or a.is_loopback or a.is_link_local or a.is_reserved
+
+
+def _names(rec, lang):
+    names = (rec or {}).get("names") or {}
+    return names.get(lang) or names.get("en") or ""
 
 
 def geo_lookup(ip: str) -> dict:
-    if _is_private(ip):
-        return {"country": "Local", "cc": "", "flag": "", "city": "", "isp": "Local"}
+    if not ip or _is_private(ip):
+        return dict(_LOCAL_GEO)
     if not _geo_enabled():
         return dict(_EMPTY_GEO)
-    now = time.time()
-    with _geo_lock:
-        cached = _geo_cache.get(ip)
-        if cached and now - cached["_ts"] < GEO_TTL:
-            return cached
-    try:
-        safe_ip = urllib.parse.quote(ip, safe='')
-        url = f"{GEO_BASE}/json/{safe_ip}?fields={_GEO_FIELDS}"
-        req = urllib.request.Request(url, headers={"User-Agent": "TrustTunnel-Admin/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read().decode())
-        if data.get("status") == "success":
-            result = {
-                "country": data.get("country", ""),
-                "cc": data.get("countryCode", ""),
-                "flag": _cc_to_flag(data.get("countryCode", "")),
-                "city": data.get("city", ""),
-                "isp": data.get("isp", data.get("org", "")),
-                "_ts": now,
-            }
-        else:
-            result = {"country": "", "cc": "", "flag": "", "city": "", "isp": "", "_ts": now}
-        with _geo_lock:
-            if len(_geo_cache) >= 500:
-                oldest = min(_geo_cache, key=lambda k: _geo_cache[k]["_ts"])
-                del _geo_cache[oldest]
-            _geo_cache[ip] = result
-        return result
-    except Exception:
-        result = {"country": "", "cc": "", "flag": "", "city": "", "isp": "", "_ts": now}
-        with _geo_lock:
-            _geo_cache[ip] = result
-        return result
+    cached = _geo_cache.get(ip)
+    if cached is not None:
+        return cached
+    out = dict(_EMPTY_GEO)
+    city = _reader("city")
+    if city:
+        try:
+            r = city.get(ip) or {}
+            cc = ((r.get("country") or {}).get("iso_code") or "").upper()
+            out.update(cc=cc, flag=_cc_to_flag(cc),
+                       country=_names(r.get("country"), "en"), country_ru=_names(r.get("country"), "ru"),
+                       city=_names(r.get("city"), "en"), city_ru=_names(r.get("city"), "ru"))
+        except Exception:
+            pass
+    asn = _reader("asn")
+    if asn:
+        try:
+            r = asn.get(ip) or {}
+            out["isp"] = r.get("autonomous_system_organization") or ""
+            out["asn"] = r.get("autonomous_system_number") or ""
+        except Exception:
+            pass
+    if len(_geo_cache) >= GEO_CACHE_MAX:
+        _geo_cache.clear()
+    _geo_cache[ip] = out
+    return out
 
 
 def geo_lookup_batch(ips: list) -> dict:
-    now = time.time()
-    results = {}
-    to_fetch = []
-    if not _geo_enabled():
-        return {ip: ({"country": "Local", "cc": "", "flag": "", "city": "", "isp": "Local"}
-                     if _is_private(ip) else dict(_EMPTY_GEO)) for ip in ips}
-    for ip in ips:
-        if _is_private(ip):
-            results[ip] = {"country": "Local", "cc": "", "flag": "", "city": "", "isp": "Local"}
-            continue
-        with _geo_lock:
-            cached = _geo_cache.get(ip)
-            if cached and now - cached["_ts"] < GEO_TTL:
-                results[ip] = cached
-                continue
-        to_fetch.append(ip)
-    if not to_fetch:
-        return results
-    for batch_start in range(0, len(to_fetch), 100):
-        batch = to_fetch[batch_start:batch_start + 100]
-        try:
-            payload = json.dumps([
-                {"query": ip, "fields": _GEO_FIELDS}
-                for ip in batch
-            ]).encode()
-            req = urllib.request.Request(
-                GEO_BASE + "/batch",
-                data=payload,
-                headers={"Content-Type": "application/json", "User-Agent": "TrustTunnel-Admin/1.0"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode())
-            for item in data:
-                ip = item.get("query", "")
-                if item.get("status") == "success":
-                    result = {
-                        "country": item.get("country", ""),
-                        "cc": item.get("countryCode", ""),
-                        "flag": _cc_to_flag(item.get("countryCode", "")),
-                        "city": item.get("city", ""),
-                        "isp": item.get("isp", item.get("org", "")),
-                        "_ts": now,
-                    }
-                else:
-                    result = {"country": "", "cc": "", "flag": "", "city": "", "isp": "", "_ts": now}
-                with _geo_lock:
-                    if len(_geo_cache) >= 500:
-                        oldest = min(_geo_cache, key=lambda k: _geo_cache[k]["_ts"])
-                        del _geo_cache[oldest]
-                    _geo_cache[ip] = result
-                results[ip] = result
-        except Exception as e:
-            logger.warning("Batch geo failed: %s", e)
-            for ip in batch:
-                result = {"country": "", "cc": "", "flag": "", "city": "", "isp": "", "_ts": now}
-                with _geo_lock:
-                    _geo_cache[ip] = result
-                results[ip] = result
-    return results
+    return {ip: geo_lookup(ip) for ip in ips if ip}
 
 
 def enrich_with_geo(items: list, ip_key: str = "ip") -> list:
-    ips = [item.get(ip_key) for item in items if item.get(ip_key)]
-    geo_map = geo_lookup_batch(ips)
     for item in items:
         ip = item.get(ip_key)
-        if ip and ip in geo_map:
-            item["geo"] = {k: v for k, v in geo_map[ip].items() if k != "_ts"}
+        if ip:
+            item["geo"] = geo_lookup(ip)
     return items
+
+
+def geo_status() -> dict:
+    out = {"enabled": _geo_enabled(), "files": {}}
+    for kind in _GEO_FILES:
+        try:
+            st = _geo_path(kind).stat()
+            out["files"][kind] = {"size_mb": round(st.st_size / 1048576, 1), "updated": int(st.st_mtime)}
+        except OSError:
+            out["files"][kind] = None
+    return out
+
+
+def _months_back(n):
+    d = _date.today().replace(day=1)
+    out = []
+    for _ in range(n):
+        out.append(d.strftime("%Y-%m"))
+        d = (d - _td(days=1)).replace(day=1)
+    return out
+
+
+def _download_one(kind) -> str:
+    import urllib.request
+    import config
+    config.GEO_DIR.mkdir(parents=True, exist_ok=True)
+    dest = _geo_path(kind)
+    tmp_gz = dest.with_suffix(".mmdb.gz.part")
+    tmp = dest.with_suffix(".mmdb.part")
+    last_err = ""
+    # The new month's file appears a few days into the month.
+    for month in _months_back(2):
+        url = _GEO_URL % (_GEO_FILES[kind], month)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "tt-panel"})
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_gz, "wb") as f:
+                _shutil.copyfileobj(resp, f, 1 << 20)
+            with gzip.open(tmp_gz, "rb") as src, open(tmp, "wb") as dst:
+                _shutil.copyfileobj(src, dst, 1 << 20)
+            import maxminddb
+            maxminddb.open_database(str(tmp), maxminddb.MODE_FILE).close()
+            _os.replace(str(tmp), str(dest))
+            logger.info("Geo database %s updated (%s)", dest.name, month)
+            return ""
+        except Exception as e:
+            last_err = "%s: %s" % (month, e)
+        finally:
+            for p in (tmp_gz, tmp):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    logger.warning("Geo database %s not updated: %s", dest.name, last_err)
+    return last_err
+
+
+def update_geo_db_if_stale(force=False):
+    """Refresh missing or month-old databases. Safe to call often; runs once at a time."""
+    if not _geo_enabled():
+        return
+    try:
+        import maxminddb  # noqa: F401
+    except ImportError:
+        return
+    if not _geo_update_lock.acquire(blocking=False):
+        return
+    try:
+        for kind in _GEO_FILES:
+            try:
+                age = time.time() - _geo_path(kind).stat().st_mtime
+            except OSError:
+                age = None
+            if force or age is None or age > GEO_REFRESH_DAYS * 86400:
+                _download_one(kind)
+    finally:
+        _geo_update_lock.release()

@@ -1,6 +1,5 @@
 import asyncio
 import secrets
-import time
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -11,16 +10,32 @@ from auth import (
     check_session, require_auth, check_rate_limit, _hash_token, needs_rehash,
     setup_locked, request_is_secure, MIN_PASSWORD_LEN,
     record_login_failure, clear_login_failures, login_security_status, _fmt_wait,
+    client_ip_known, device_key, issue_device, touch_device, device_failure,
+    check_global_budget, record_global_failure, global_budget_status,
+    new_session, list_sessions, revoke_sessions, SESSION_ABSOLUTE_MAX,
+    DEVICE_COOKIE, DEVICE_TTL, totp_enabled, totp_match, totp_new_secret,
 )
 from routes import app
 
 
 def _set_session_cookie(resp, token, ttl, secure):
+    # The server enforces the idle timeout; the cookie only has to outlive it.
     resp.set_cookie(
         "tt_session", token,
         httponly=True,
         secure=secure,
-        max_age=ttl,
+        max_age=max(ttl, SESSION_ABSOLUTE_MAX),
+        samesite="strict" if secure else "lax",
+        path="/",
+    )
+
+
+def _set_device_cookie(resp, token, secure):
+    resp.set_cookie(
+        DEVICE_COOKIE, token,
+        httponly=True,
+        secure=secure,
+        max_age=DEVICE_TTL,
         samesite="strict" if secure else "lax",
         path="/",
     )
@@ -55,41 +70,70 @@ async def setup_admin(request: Request):
 
 @app.post("/api/login")
 async def login(request: Request):
+    ip_known = client_ip_known(request)
     client_ip = request.client.host if request.client else "unknown"
-    check_rate_limit(client_ip)
+    dev = await asyncio.to_thread(device_key, request)
+    ua = request.headers.get("user-agent", "")
+
+    if ip_known:
+        check_rate_limit(client_ip)
+    elif not dev:
+        check_global_budget()
+
     body = await request.json()
-    pw = body.get("password", "")
+    pw = str(body.get("password", ""))
+    code = str(body.get("code", "") or "")
     db = await asyncio.to_thread(load_panel_db)
     stored = db.get("admin_password_hash", "")
     if not stored:
         raise HTTPException(400, "Setup required")
-    if not await asyncio.to_thread(verify_password, pw, stored):
-        ua = request.headers.get("user-agent", "")
-        banned = await asyncio.to_thread(record_login_failure, client_ip, ua)
-        if banned:
-            raise HTTPException(429, "Too many attempts. Try again in %s." % _fmt_wait(banned))
-        raise HTTPException(401, "Bad password")
+
+    ok = await asyncio.to_thread(verify_password, pw, stored)
+    totp = db.get("totp") or {}
+    step = None
+    if ok and totp_enabled(db):
+        step = totp_match(totp.get("secret", ""), code, totp.get("last_step"))
+        ok = step is not None
+
+    if not ok:
+        # One message for both factors, so a guess reveals nothing about which was wrong.
+        if dev:
+            await asyncio.to_thread(device_failure, dev)
+            raise HTTPException(401, "Wrong password or code")
+        if ip_known:
+            banned = await asyncio.to_thread(record_login_failure, client_ip, ua)
+            if banned:
+                raise HTTPException(429, "Too many attempts. Try again in %s." % _fmt_wait(banned))
+        else:
+            await asyncio.to_thread(record_global_failure, ua)
+        raise HTTPException(401, "Wrong password or code")
 
     token = secrets.token_hex(32)
     token_hash = _hash_token(token)
     new_hash = await asyncio.to_thread(hash_password, pw) if needs_rehash(stored) else None
+    holder = {}
 
     def _mutate(d):
-        sessions = d.setdefault("sessions", {})
-        ttl = d.get("panel_settings", {}).get("session_ttl", 86400)
-        cutoff = time.time() - ttl
-        for k in [k for k, v in sessions.items() if v.get("created", 0) <= cutoff]:
-            del sessions[k]
-        sessions[token_hash] = {"created": time.time()}
+        ttl = new_session(token_hash, ua, d)
         if new_hash:
             d["admin_password_hash"] = new_hash
+        if step is not None:
+            d.setdefault("totp", {})["last_step"] = step
+        if dev:
+            touch_device(dev, d)
+        else:
+            holder["device"] = issue_device(ua, d)
         return ttl
 
     session_ttl = await asyncio.to_thread(update_panel_db, _mutate)
-    await asyncio.to_thread(clear_login_failures, client_ip)
+    if ip_known:
+        await asyncio.to_thread(clear_login_failures, client_ip)
 
+    secure = request_is_secure(request)
     resp = JSONResponse({"ok": True})
-    _set_session_cookie(resp, token, session_ttl, request_is_secure(request))
+    _set_session_cookie(resp, token, session_ttl, secure)
+    if holder.get("device"):
+        _set_device_cookie(resp, holder["device"], secure)
     return resp
 
 
@@ -115,14 +159,43 @@ async def auth_status(request: Request):
         "setup_required": not db.get("admin_password_hash") and not setup_locked(),
         "setup_locked": setup_locked(),
         "min_password_len": MIN_PASSWORD_LEN,
+        # Needed before login so the form can ask for the code up front.
+        "totp": totp_enabled(db),
     }
 
 
 @app.get("/api/security/logins")
 async def security_logins(request: Request):
-    """Active lockouts and recent failed logins, for the Settings tab."""
+    """Lockouts, recent failed logins and the shared attempt budget."""
     await require_auth(request)
-    return await asyncio.to_thread(login_security_status)
+    data = await asyncio.to_thread(login_security_status)
+    data["behind_proxy"] = not client_ip_known(request)
+    data["budget"] = global_budget_status()
+    return data
+
+
+@app.get("/api/sessions")
+async def get_sessions(request: Request):
+    await require_auth(request)
+    request.state.device_key = await asyncio.to_thread(device_key, request)
+    data = await asyncio.to_thread(list_sessions, request)
+    mine = request.state.device_key
+    for d in data["devices"]:
+        d["current"] = bool(mine and mine.startswith(d["id"]))
+    return data
+
+
+@app.post("/api/sessions/revoke")
+async def revoke(request: Request):
+    await require_auth(request)
+    body = await request.json()
+    request.state.device_key = await asyncio.to_thread(device_key, request)
+    removed = await asyncio.to_thread(
+        revoke_sessions, request,
+        str(body.get("session") or "") or None,
+        bool(body.get("others")),
+        str(body.get("device") or "") or None)
+    return {"ok": True, "removed": removed}
 
 
 @app.post("/api/change-password")
@@ -148,3 +221,70 @@ async def change_admin_password(request: Request):
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("tt_session", path="/")
     return resp
+
+
+# ── Two-factor authentication ───────────────────────────────────
+
+@app.get("/api/totp")
+async def totp_status(request: Request):
+    await require_auth(request)
+    db = await asyncio.to_thread(load_panel_db)
+    return {"enabled": totp_enabled(db)}
+
+
+@app.post("/api/totp/setup")
+async def totp_setup(request: Request):
+    """Start enrolment: a fresh secret that becomes active only once confirmed."""
+    await require_auth(request)
+    from services import get_domain
+    secret = totp_new_secret()
+
+    def _mutate(d):
+        if totp_enabled(d):
+            raise HTTPException(400, "Two-factor authentication is already on")
+        d["totp_pending"] = secret
+
+    await asyncio.to_thread(update_panel_db, _mutate)
+    label = "TrustTunnel:%s" % get_domain()
+    uri = "otpauth://totp/%s?secret=%s&issuer=TrustTunnel&digits=6&period=30" % (
+        label.replace(" ", "%20"), secret)
+    return {"secret": secret, "uri": uri}
+
+
+@app.post("/api/totp/enable")
+async def totp_enable(request: Request):
+    await require_auth(request)
+    body = await request.json()
+    code = body.get("code", "")
+
+    def _mutate(d):
+        secret = d.get("totp_pending")
+        if not secret:
+            raise HTTPException(400, "Start the setup first")
+        step = totp_match(secret, code)
+        if step is None:
+            raise HTTPException(400, "The code does not match. Check the time on your phone and try again.")
+        d["totp"] = {"enabled": True, "secret": secret, "last_step": step}
+        d.pop("totp_pending", None)
+
+    await asyncio.to_thread(update_panel_db, _mutate)
+    return {"ok": True}
+
+
+@app.post("/api/totp/disable")
+async def totp_disable(request: Request):
+    await require_auth(request)
+    body = await request.json()
+    db = await asyncio.to_thread(load_panel_db)
+    if not await asyncio.to_thread(verify_password, str(body.get("password", "")), db.get("admin_password_hash", "")):
+        raise HTTPException(401, "Wrong password or code")
+    t = db.get("totp") or {}
+    if totp_enabled(db) and totp_match(t.get("secret", ""), body.get("code", ""), t.get("last_step")) is None:
+        raise HTTPException(401, "Wrong password or code")
+
+    def _mutate(d):
+        d.pop("totp", None)
+        d.pop("totp_pending", None)
+
+    await asyncio.to_thread(update_panel_db, _mutate)
+    return {"ok": True}

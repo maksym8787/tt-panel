@@ -90,15 +90,20 @@ def cleanup_old_data():
     global _last_vacuum_ts
     try:
         from auth import load_panel_db
-        days = load_panel_db().get("panel_settings", {}).get("max_history_days", MAX_HISTORY_DAYS)
+        ps = load_panel_db().get("panel_settings", {})
+        days = ps.get("max_history_days", MAX_HISTORY_DAYS)
+        # The connection log holds destinations per client IP: kept for less
+        # time than aggregate traffic, which says nothing about where anyone went.
+        conn_days = min(ps.get("conn_retention_days", 7), days)
     except Exception:
-        days = MAX_HISTORY_DAYS
+        days, conn_days = MAX_HISTORY_DAYS, 7
     cutoff = int(time.time()) - (days * 86400)
+    conn_cutoff = int(time.time()) - (conn_days * 86400)
     with get_db() as conn:
         conn.execute("PRAGMA busy_timeout=5000")
         c = conn.cursor()
         c.execute("DELETE FROM metrics_snapshots WHERE ts < ?", (cutoff,))
-        c.execute("DELETE FROM connections WHERE ts < ?", (cutoff,))
+        c.execute("DELETE FROM connections WHERE ts < ?", (conn_cutoff,))
         c.execute("DELETE FROM traffic_hourly WHERE hour_ts < ?", (cutoff,))
         c.execute("DELETE FROM client_usage_hourly WHERE hour_ts < ?", (cutoff,))
         conn.commit()

@@ -338,12 +338,21 @@ def collector_loop():
     global _last_log_pos, _last_session_cleanup
     from services import auto_renew_cert_if_needed, backfill_created_at
     from services.notify import check_and_alert
+    from services import reload as reload_svc
+    from services import sync as sync_svc
+    from network import update_geo_db_if_stale
+    import threading
 
     _last_log_pos = _load_last_log_pos()
     try:
         backfill_created_at()
     except Exception:
         logger.error("created_at backfill failed:\n%s", traceback.format_exc())
+    try:
+        reload_svc.init_last_good()
+    except Exception:
+        logger.error("last-good snapshot failed:\n%s", traceback.format_exc())
+    last_geo_check = 0.0
 
     while not _shutdown_event.is_set():
         try:
@@ -358,7 +367,12 @@ def collector_loop():
                 _last_session_cleanup = time.time()
                 cleanup_expired_sessions()
             auto_renew_cert_if_needed()
+            reload_svc.tick()
+            sync_svc.tick()
             check_and_alert()
+            if time.time() - last_geo_check > 86400:
+                last_geo_check = time.time()
+                threading.Thread(target=update_geo_db_if_stale, daemon=True).start()
         except Exception:
             logger.error("Collector error:\n%s", traceback.format_exc())
         _shutdown_event.wait(timeout=COLLECT_INTERVAL)

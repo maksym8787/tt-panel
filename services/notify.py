@@ -27,7 +27,13 @@ DEFAULTS = {
     "alert_login_lockout": True,
     "cert_days_threshold": 14,
     "disk_percent_threshold": 85,
+    # Alert when a neighbour (Settings -> Servers) stops answering. A server
+    # cannot report its own death, so each one watches the others.
+    "alert_peer_down": True,
 }
+
+PEER_FAILS_TO_ALERT = 3
+_peer_state = {}   # host -> {"ok": bool, "fails": int, "checked": ts, "error": str, "ms": int}
 
 
 def get_settings():
@@ -119,6 +125,11 @@ def _hostname():
 def check_and_alert():
     """Evaluate all alert conditions. Called from the collector loop."""
     cfg = get_settings()
+    # Neighbours are checked even with alerts off, so Settings can show them.
+    try:
+        check_peers(cfg)
+    except Exception as e:
+        logger.debug("peer check failed: %s", e)
     if not cfg.get("enabled") or not cfg.get("bot_token") or not cfg.get("chat_id"):
         return
 
@@ -164,6 +175,82 @@ def check_and_alert():
                 _resolve("disk_full", "Disk usage back to normal", cfg)
         except Exception as e:
             logger.debug("disk alert check failed: %s", e)
+
+
+def check_peer(host: str, timeout=8):
+    """(ok, detail_or_ms): TLS handshake with a valid cert, then GET /health -> 200.
+
+    Every panel answers /health outside its secret path, so this needs no
+    credentials and looks like any other client.
+    """
+    import http.client
+    import socket
+    import ssl
+    t0 = time.time()
+    try:
+        ctx = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(host, 443, timeout=timeout, context=ctx)
+        conn.request("GET", "/health", headers={"User-Agent": "Mozilla/5.0"})
+        resp = conn.getresponse()
+        resp.read(256)
+        conn.close()
+        if resp.status == 200:
+            return True, int((time.time() - t0) * 1000)
+        return False, "HTTP %d" % resp.status
+    except ssl.SSLCertVerificationError as e:
+        return False, "certificate: %s" % (e.verify_message or e)
+    except (socket.timeout, TimeoutError):
+        return False, "timeout"
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, str(e)[:120])
+
+
+def check_peers(cfg=None):
+    cfg = cfg or get_settings()
+    from services.sync import cluster_settings, peer_host
+    peers = [peer_host(p) for p in (cluster_settings().get("peers") or []) if p]
+    for host in list(_peer_state):
+        if host not in peers:
+            _peer_state.pop(host, None)
+    alerting = cfg.get("enabled") and cfg.get("bot_token") and cfg.get("chat_id") \
+        and cfg.get("alert_peer_down", True)
+    for host in peers:
+        ok, info = check_peer(host)
+        st = _peer_state.setdefault(host, {"ok": True, "fails": 0})
+        st["checked"] = int(time.time())
+        if ok:
+            st.update(ok=True, fails=0, error="", ms=info)
+            if alerting:
+                _resolve("peer_" + host, "Server %s is reachable again" % host, cfg)
+        else:
+            st["fails"] = st.get("fails", 0) + 1
+            st.update(ok=False, error=info, ms=None)
+            if alerting and st["fails"] >= PEER_FAILS_TO_ALERT:
+                _fire("peer_" + host, "Server %s is not answering" % host,
+                      "%d checks in a row failed: %s" % (st["fails"], info), cfg)
+
+
+def peer_status():
+    return {h: dict(v) for h, v in _peer_state.items()}
+
+
+def notify_bruteforce(failures: int, window: int):
+    cfg = get_settings()
+    if not cfg.get("enabled") or not cfg.get("alert_login_lockout", True):
+        return
+    _fire("bruteforce", "Password guessing on the panel",
+          "%d failed logins in the last %d minutes. Unknown browsers are limited to a few "
+          "attempts a minute; consider turning on two-factor authentication."
+          % (failures, window // 60), cfg)
+
+
+def notify_event(key: str, title: str, body: str):
+    """A one-off event (no "resolved" follows); still rate-limited per key."""
+    cfg = get_settings()
+    if not cfg.get("enabled"):
+        return
+    _fire(key, title, body, cfg)
+    _set_alert_state(key, {"sent": time.time()})
 
 
 def notify_login_lockout(ip: str, seconds: int):

@@ -207,6 +207,54 @@ def _clean_export(stdout, fmt):
     return stdout.strip()
 
 
+def _read_varint(data: bytes, off: int):
+    first = data[off]
+    n = 1 << (first >> 6)
+    if off + n > len(data):
+        raise ValueError("truncated varint")
+    v = first & 0x3F
+    for i in range(1, n):
+        v = (v << 8) | data[off + i]
+    return v, off + n
+
+
+def deeplink_compat_v1(link: str) -> str:
+    """Re-label a format-2 deep-link as format 1 when that loses nothing.
+
+    Endpoint 1.3.1 marks every link as format 2, and app versions that know
+    only format 1 refuse such a QR even though the content is unchanged. Format
+    2 is only needed for subscription-only links that carry no hostname; for
+    everything else TrustTunnel itself returns to format 1 after 1.3.1. Unknown
+    tags are skipped by format-1 parsers, so the newer optional fields survive.
+    """
+    import base64
+    if not link or not link.startswith("tt://"):
+        return link
+    prefix = "tt://?" if link.startswith("tt://?") else "tt://"
+    payload = link[len(prefix):]
+    try:
+        data = bytearray(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        off, version_at, tags = 0, None, set()
+        while off < len(data):
+            tag, off = _read_varint(data, off)
+            length, off = _read_varint(data, off)
+            if off + length > len(data):
+                return link
+            if tag == 0x00 and length == 1:
+                version_at = off
+            tags.add(tag)
+            off += length
+    except Exception:
+        return link
+    if version_at is None or data[version_at] != 2 or 0x01 not in tags:
+        return link
+    data[version_at] = 1
+    out = base64.urlsafe_b64encode(bytes(data)).decode()
+    if "=" not in payload:
+        out = out.rstrip("=")
+    return prefix + out
+
+
 def export_client_config(username, fmt="toml"):
     if fmt not in EXPORT_FORMATS:
         raise ValueError("unsupported format: %s" % fmt)
@@ -219,7 +267,8 @@ def export_client_config(username, fmt="toml"):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, cwd=str(TT_DIR))
         if r.returncode == 0:
-            return _clean_export(r.stdout, fmt)
+            out = _clean_export(r.stdout, fmt)
+            return deeplink_compat_v1(out) if fmt == "deeplink" and out else out
         logger.error("export_client_config failed (rc=%d): %s", r.returncode, r.stderr.strip()[:300])
     except Exception as e:
         logger.error("export_client_config exception: %s", e)

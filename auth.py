@@ -1,10 +1,13 @@
 import asyncio
+import base64
 import copy
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
+import struct
 import threading
 import time
 
@@ -43,6 +46,32 @@ _login_state = {}
 _bans_loaded = False
 
 PBKDF2_ITERATIONS = 200_000
+
+# Behind the endpoint's reverse proxy every visitor arrives from 127.0.0.1: the
+# proxy does not forward the client address. Per-IP lockouts would then lock
+# out everyone at once, the owner included. Instead:
+#   * a browser that has logged in before carries a "trusted device" cookie and
+#     is never throttled by strangers' failures;
+#   * everyone else shares a small budget of failed attempts per minute, so a
+#     brute force is slowed to a crawl but can lock the owner out for at most a
+#     minute, never for a day.
+DEVICE_COOKIE = "tt_dev"
+DEVICE_TTL = 90 * 86400
+DEVICE_MAX = 20
+DEVICE_MAX_FAILS = 10
+GLOBAL_FAIL_BUDGET = 10          # failed attempts ...
+GLOBAL_FAIL_PERIOD = 60          # ... per this many seconds, for unknown browsers
+BRUTEFORCE_ALERT_AT = 30         # failures within BRUTEFORCE_WINDOW -> Telegram
+BRUTEFORCE_WINDOW = 900
+
+# Sessions slide: each request within session_ttl of the last one keeps the
+# session alive, up to SESSION_ABSOLUTE_MAX after login.
+SESSION_ABSOLUTE_MAX = 7 * 86400
+SESSION_TOUCH_EVERY = 60
+SESSION_MAX = 50
+
+_global_fails = []               # timestamps of recent failures from unknown browsers
+_global_lock = threading.Lock()
 
 
 def _deep_copy_panel(d):
@@ -228,18 +257,251 @@ def request_is_secure(request) -> bool:
     return request.url.scheme == "https"
 
 
+def _session_alive(s: dict, ttl: int, now: float) -> bool:
+    created = s.get("created", 0)
+    last = s.get("last", created)
+    return now - last <= ttl and now - created <= max(ttl, SESSION_ABSOLUTE_MAX)
+
+
 def check_session(request) -> bool:
     token = request.cookies.get("tt_session")
     if not token:
         return False
+    key = _hash_token(token)
     db = load_panel_db()
-    s = db.get("sessions", {}).get(_hash_token(token))
+    s = db.get("sessions", {}).get(key)
     if not s:
         return False
     ttl = db.get("panel_settings", {}).get("session_ttl", 86400)
-    # Expired sessions are reaped by the collector; the read path stays read-only
-    # so that concurrent requests cannot clobber each other's writes.
-    return time.time() - s.get("created", 0) <= ttl
+    now = time.time()
+    if not _session_alive(s, ttl, now):
+        return False
+    # Slide the idle window, but write at most once a minute per session.
+    if now - s.get("last", s.get("created", 0)) > SESSION_TOUCH_EVERY:
+        def _touch(d):
+            cur = d.get("sessions", {}).get(key)
+            if cur is not None:
+                cur["last"] = now
+        try:
+            update_panel_db(_touch)
+        except Exception as e:
+            logger.debug("session touch failed: %s", e)
+    return True
+
+
+def current_session_key(request):
+    token = request.cookies.get("tt_session")
+    return _hash_token(token) if token else None
+
+
+def list_sessions(request):
+    db = load_panel_db()
+    ttl = db.get("panel_settings", {}).get("session_ttl", 86400)
+    now = time.time()
+    mine = current_session_key(request)
+    out = []
+    for k, s in (db.get("sessions") or {}).items():
+        if not _session_alive(s, ttl, now):
+            continue
+        out.append({"id": k[:16], "created": int(s.get("created", 0)),
+                    "last": int(s.get("last", s.get("created", 0))),
+                    "ua": s.get("ua", ""), "current": k == mine})
+    out.sort(key=lambda x: (not x["current"], -x["last"]))
+    devices = [{"id": k[:16], "created": int(v.get("created", 0)), "last": int(v.get("last", 0)),
+                "ua": v.get("ua", "")}
+               for k, v in (db.get("devices") or {}).items()]
+    devices.sort(key=lambda x: -x["last"])
+    return {"sessions": out, "devices": devices}
+
+
+def revoke_sessions(request, session_id=None, others=False, device_id=None):
+    mine = current_session_key(request)
+
+    def _mutate(d):
+        sessions = d.setdefault("sessions", {})
+        removed = 0
+        for k in list(sessions):
+            if (others and k != mine) or (session_id and k.startswith(session_id) and k != mine):
+                del sessions[k]
+                removed += 1
+        if device_id:
+            for k in list(d.get("devices") or {}):
+                if k.startswith(device_id):
+                    del d["devices"][k]
+                    removed += 1
+        if others:
+            # "Sign out everywhere else" also forgets every other trusted device.
+            mydev = getattr(request.state, "device_key", None)
+            for k in list(d.get("devices") or {}):
+                if k != mydev:
+                    del d["devices"][k]
+                    removed += 1
+        return removed
+
+    return update_panel_db(_mutate)
+
+
+def new_session(token_hash: str, ua: str, d: dict) -> int:
+    """Register a session inside an update_panel_db transaction; returns ttl."""
+    sessions = d.setdefault("sessions", {})
+    ttl = d.get("panel_settings", {}).get("session_ttl", 86400)
+    now = time.time()
+    for k in [k for k, v in sessions.items() if not _session_alive(v, ttl, now)]:
+        del sessions[k]
+    if len(sessions) >= SESSION_MAX:
+        for k, _ in sorted(sessions.items(), key=lambda kv: kv[1].get("last", 0))[:len(sessions) - SESSION_MAX + 1]:
+            del sessions[k]
+    sessions[token_hash] = {"created": now, "last": now, "ua": (ua or "")[:160]}
+    return ttl
+
+
+# ── Trusted devices ─────────────────────────────────────────────
+
+def device_key(request):
+    """Hash of a valid trusted-device cookie, or None."""
+    token = request.cookies.get(DEVICE_COOKIE)
+    if not token or len(token) > 128:
+        return None
+    key = _hash_token(token)
+    dev = (load_panel_db().get("devices") or {}).get(key)
+    if not dev or time.time() - dev.get("created", 0) > DEVICE_TTL:
+        return None
+    return key
+
+
+def issue_device(ua: str, d: dict) -> str:
+    """Create a trusted device inside an update_panel_db transaction; returns the cookie."""
+    token = secrets.token_urlsafe(32)
+    devices = d.setdefault("devices", {})
+    now = time.time()
+    for k in [k for k, v in devices.items() if now - v.get("created", 0) > DEVICE_TTL]:
+        del devices[k]
+    if len(devices) >= DEVICE_MAX:
+        for k, _ in sorted(devices.items(), key=lambda kv: kv[1].get("last", 0))[:len(devices) - DEVICE_MAX + 1]:
+            del devices[k]
+    devices[_hash_token(token)] = {"created": now, "last": now, "ua": (ua or "")[:160], "fails": 0}
+    return token
+
+
+def touch_device(key: str, d: dict):
+    dev = (d.get("devices") or {}).get(key)
+    if dev is not None:
+        dev["last"] = time.time()
+        dev["fails"] = 0
+
+
+def device_failure(key: str):
+    """Count a failure from a trusted device; too many revokes its trust."""
+    def _mutate(d):
+        dev = (d.get("devices") or {}).get(key)
+        if dev is None:
+            return
+        dev["fails"] = dev.get("fails", 0) + 1
+        if dev["fails"] >= DEVICE_MAX_FAILS:
+            del d["devices"][key]
+            logger.warning("Trusted device revoked after %d failed logins", DEVICE_MAX_FAILS)
+    try:
+        update_panel_db(_mutate)
+    except Exception:
+        pass
+
+
+# ── Shared budget for browsers we cannot tell apart ────────────
+
+def check_global_budget():
+    now = time.time()
+    with _global_lock:
+        recent = [t for t in _global_fails if now - t < GLOBAL_FAIL_PERIOD]
+        _global_fails[:] = [t for t in _global_fails if now - t < BRUTEFORCE_WINDOW]
+        if len(recent) >= GLOBAL_FAIL_BUDGET:
+            wait = int(GLOBAL_FAIL_PERIOD - (now - min(recent))) + 1
+            raise HTTPException(429, "Too many attempts. Try again in %s." % _fmt_wait(wait))
+
+
+def record_global_failure(user_agent: str = ""):
+    now = time.time()
+    with _global_lock:
+        _global_fails.append(now)
+        _global_fails[:] = [t for t in _global_fails if now - t < BRUTEFORCE_WINDOW]
+        burst = len(_global_fails)
+    logger.warning("Failed login via proxy (UA: %.80s)", user_agent or "-")
+
+    def _mutate(db):
+        log = db.get("failed_logins", [])
+        log.insert(0, {"ts": int(now), "ip": "", "ua": (user_agent or "")[:120], "banned_for": 0})
+        db["failed_logins"] = log[:FAILED_LOG_MAX]
+    try:
+        update_panel_db(_mutate)
+    except Exception:
+        pass
+    if burst >= BRUTEFORCE_ALERT_AT:
+        try:
+            from services.notify import notify_bruteforce
+            notify_bruteforce(burst, BRUTEFORCE_WINDOW)
+        except Exception:
+            pass
+
+
+def global_budget_status():
+    now = time.time()
+    with _global_lock:
+        recent = [t for t in _global_fails if now - t < GLOBAL_FAIL_PERIOD]
+        window = [t for t in _global_fails if now - t < BRUTEFORCE_WINDOW]
+    return {"recent": len(recent), "budget": GLOBAL_FAIL_BUDGET, "period": GLOBAL_FAIL_PERIOD,
+            "window_failures": len(window), "window": BRUTEFORCE_WINDOW}
+
+
+def client_ip_known(request) -> bool:
+    """False when the request came through the endpoint's reverse proxy."""
+    import config
+    ip = request.client.host if request.client else ""
+    return not (config.BEHIND_PROXY and ip in ("127.0.0.1", "::1", ""))
+
+
+# ── TOTP (RFC 6238) ─────────────────────────────────────────────
+
+TOTP_STEP = 30
+TOTP_DIGITS = 6
+
+
+def totp_new_secret() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+
+def _hotp(key: bytes, counter: int) -> int:
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    return (struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % (10 ** TOTP_DIGITS)
+
+
+def totp_code(secret: str, at: float = None) -> str:
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    return "%0*d" % (TOTP_DIGITS, _hotp(key, int((at if at is not None else time.time()) // TOTP_STEP)))
+
+
+def totp_match(secret: str, code, last_step=None, at: float = None, window: int = 1):
+    """Return the matched time step, or None. Steps at or before last_step are
+    refused so an observed code cannot be replayed."""
+    code = re.sub(r"\s", "", str(code or ""))
+    if not secret or len(code) != TOTP_DIGITS or not code.isdigit():
+        return None
+    try:
+        key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    except Exception:
+        return None
+    step = int((at if at is not None else time.time()) // TOTP_STEP)
+    for s in range(step - window, step + window + 1):
+        if last_step is not None and s <= last_step:
+            continue
+        if hmac.compare_digest("%0*d" % (TOTP_DIGITS, _hotp(key, s)), code):
+            return s
+    return None
+
+
+def totp_enabled(db=None) -> bool:
+    db = db if db is not None else load_panel_db()
+    t = db.get("totp") or {}
+    return bool(t.get("enabled") and t.get("secret"))
 
 
 async def require_auth(request):
@@ -384,8 +646,8 @@ def cleanup_expired_sessions():
         if not sessions:
             return 0
         ttl = db.get("panel_settings", {}).get("session_ttl", 86400)
-        cutoff = time.time() - ttl
-        alive = {k: v for k, v in sessions.items() if v.get("created", 0) > cutoff}
+        now = time.time()
+        alive = {k: v for k, v in sessions.items() if _session_alive(v, ttl, now)}
         removed = len(sessions) - len(alive)
         if removed:
             db["sessions"] = alive

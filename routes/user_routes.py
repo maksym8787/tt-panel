@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import json
 import io
 from datetime import datetime
 
@@ -12,6 +13,7 @@ from services import (
     generate_password, schedule_reload, EXPORT_FORMATS, USERNAME_RE,
 )
 from routes import app
+from services.sync import local_changed as _sync_changed
 
 MAX_IMPORT_ROWS = 5000
 MAX_PASSWORD_LEN = 128
@@ -40,9 +42,23 @@ def _clean_created(value):
 
 @app.get("/api/users")
 async def list_users(request: Request):
+    """The user list. Passwords are not included: the list is polled every half
+    minute, and a password is fetched only when someone asks to see it."""
     await require_auth(request)
     clients = await asyncio.to_thread(parse_credentials)
-    return {"users": [{"username": c["username"], "password": c.get("password", ""), "enabled": c.get("enabled", True), "created_at": c.get("created_at", "")} for c in clients]}
+    return {"users": [{"username": c["username"], "enabled": c.get("enabled", True),
+                       "created_at": c.get("created_at", "")} for c in clients]}
+
+
+@app.get("/api/users/{username}/password")
+async def user_password(username: str, request: Request):
+    await require_auth(request)
+    clients = await asyncio.to_thread(parse_credentials)
+    for c in clients:
+        if c["username"] == username:
+            return Response(content='{"password":%s}' % json.dumps(c.get("password", "")),
+                            media_type="application/json", headers={"Cache-Control": "no-store"})
+    raise HTTPException(404, "Not found")
 
 
 @app.post("/api/users")
@@ -69,6 +85,7 @@ async def add_user(request: Request):
 
     await asyncio.to_thread(update_credentials, _mutate)
     schedule_reload("user_add:" + username)
+    _sync_changed()
     return {"ok": True, "username": username, "password": password}
 
 
@@ -92,6 +109,7 @@ async def update_user(username: str, request: Request):
     if not await asyncio.to_thread(update_credentials, _mutate):
         raise HTTPException(404, "Not found")
     schedule_reload("password_change:" + username)
+    _sync_changed()
     return {"ok": True}
 
 
@@ -107,6 +125,7 @@ async def delete_user(username: str, request: Request):
     if not await asyncio.to_thread(update_credentials, _mutate):
         raise HTTPException(404, "Not found")
     schedule_reload("user_delete:" + username)
+    _sync_changed()
     return {"ok": True}
 
 
@@ -125,6 +144,7 @@ async def toggle_user(username: str, request: Request):
     if enabled is None:
         raise HTTPException(404, "Not found")
     schedule_reload(("user_enable" if enabled else "user_disable") + ":" + username)
+    _sync_changed()
     return {"ok": True, "enabled": enabled}
 
 
@@ -181,6 +201,7 @@ async def set_user_note(username: str, request: Request):
             notes.pop(username, None)
 
     await asyncio.to_thread(update_panel_db, _mutate)
+    _sync_changed()
     return {"ok": True}
 
 
@@ -234,4 +255,5 @@ async def import_users(request: Request):
 
         await asyncio.to_thread(update_panel_db, _save_notes)
         schedule_reload("import_csv:%d users" % added)
+        _sync_changed()
     return {"ok": True, "added": added}

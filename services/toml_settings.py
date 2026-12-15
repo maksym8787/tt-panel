@@ -168,6 +168,7 @@ def parse_hosts_structured():
         "ping_hosts": data.get("ping_hosts", []),
         "speedtest_hosts": data.get("speedtest_hosts", []),
         "reverse_proxy_hosts": data.get("reverse_proxy_hosts", []),
+        "subscription_hosts": data.get("subscription_hosts", []),
     }
     for key in result:
         if isinstance(result[key], list):
@@ -178,7 +179,9 @@ def parse_hosts_structured():
 def parse_rules_structured():
     data = _parse_toml_file(RULES_TOML)
     rules = data.get("rule", [])
-    return [{"cidr": r.get("cidr", ""), "client_random_prefix": r.get("client_random_prefix", ""), "action": r.get("action", "allow")} for r in rules]
+    return [{"cidr": r.get("cidr", ""), "client_random_prefix": r.get("client_random_prefix", ""),
+             "client_random_auth_key": r.get("client_random_auth_key", ""),
+             "action": r.get("action", "allow")} for r in rules]
 
 
 def _is_table_array(v):
@@ -323,7 +326,47 @@ def save_vpn_structured(settings):
     elif forward == "direct":
         data["forward_protocol"] = {"direct": {}}
 
-    _atomic_write_text(VPN_TOML, "\n".join(_dump_toml(data)).lstrip("\n") + "\n")
+    _write_vpn_checked(data)
+
+
+def _write_vpn_checked(data):
+    """Serialize, check the result would start, then write. Raises ValueError."""
+    from services.reload import validate_vpn_text
+    text = "\n".join(_dump_toml(data)).lstrip("\n") + "\n"
+    err = validate_vpn_text(text)
+    if err:
+        raise ValueError(err)
+    _atomic_write_text(VPN_TOML, text)
+
+
+SUBSCRIPTION_KEYS = ("enabled", "hostname", "path", "address", "name")
+
+
+def parse_subscription():
+    data = _parse_toml_file(VPN_TOML)
+    sub = data.get("subscription")
+    return dict(sub) if isinstance(sub, dict) else None
+
+
+def save_subscription(enabled: bool, path: str, name: str, hostname: str, address: str):
+    """Write [subscription]; the endpoint picks it up on SIGHUP."""
+    path = "/" + str(path or "").strip().lstrip("/")
+    if not re.match(r"^/[A-Za-z0-9._~/-]{1,63}$", path):
+        raise ValueError("path: letters, digits and / . _ ~ - only")
+    name = str(name or "").strip()[:64]
+    if any(ord(ch) < 32 for ch in name):
+        raise ValueError("name must not contain control characters")
+    _backup(VPN_TOML)
+    data = _parse_toml_file(VPN_TOML)
+    sub = data.get("subscription") if isinstance(data.get("subscription"), dict) else {}
+    sub.update({"enabled": bool(enabled), "hostname": hostname, "path": path,
+                "address": validate_host_port(address)})
+    if name:
+        sub["name"] = name
+    else:
+        sub.pop("name", None)
+    data["subscription"] = sub
+    _write_vpn_checked(data)
 
 
 def _esc(s):
@@ -336,7 +379,9 @@ def validate_cidr(value: str) -> str:
     return str(ipaddress.ip_network(v, strict=False))
 
 
-_HEXPREFIX_RE = re.compile(r'^[0-9A-Fa-f]{1,64}$')
+# client_random_prefix is "hex" or "hex/hexmask"; the auth key is plain hex.
+_HEXPREFIX_RE = re.compile(r'^[0-9A-Fa-f]{1,64}(/[0-9A-Fa-f]{1,64})?$')
+_HEXKEY_RE = re.compile(r'^[0-9A-Fa-f]{32,128}$')
 
 
 def save_rules_structured(rules):
@@ -346,7 +391,8 @@ def save_rules_structured(rules):
     for idx, r in enumerate(rules):
         cidr = str(r.get("cidr", "")).strip()
         prefix = str(r.get("client_random_prefix", "")).strip()
-        if not cidr and not prefix:
+        authkey = str(r.get("client_random_auth_key", "") or "").strip()
+        if not cidr and not prefix and not authkey:
             continue
         if cidr:
             try:
@@ -354,7 +400,9 @@ def save_rules_structured(rules):
             except ValueError as e:
                 raise ValueError("rule %d: invalid CIDR %r (%s)" % (idx + 1, r.get("cidr"), e))
         if prefix and not _HEXPREFIX_RE.match(prefix):
-            raise ValueError("rule %d: client_random_prefix must be hex" % (idx + 1))
+            raise ValueError("rule %d: client_random_prefix must be hex or hex/mask" % (idx + 1))
+        if authkey and not _HEXKEY_RE.match(authkey):
+            raise ValueError("rule %d: client_random_auth_key must be 32-128 hex digits" % (idx + 1))
         action = r.get("action", "allow")
         if action not in ("allow", "deny"):
             action = "allow"
@@ -363,6 +411,8 @@ def save_rules_structured(rules):
             lines.append('cidr = "%s"' % _esc(cidr))
         if prefix:
             lines.append('client_random_prefix = "%s"' % _esc(prefix))
+        if authkey:
+            lines.append('client_random_auth_key = "%s"' % _esc(authkey))
         lines.append('action = "%s"' % action)
         lines.append("")
 

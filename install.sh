@@ -55,7 +55,7 @@ if [ -z "$TIMEZONE" ]; then
 fi
 if [ -z "$TIMEZONE" ]; then TIMEZONE="Europe/Moscow"; fi
 
-TT_VERSION="${TT_VERSION:-1.1.0}"
+TT_VERSION="${TT_VERSION:-1.3.1}"
 # AdGuard release signing key (see VERIFY_RELEASES.md in the TrustTunnel repo).
 TT_GPG_KEY="${TT_GPG_KEY:-28645AC9776EC4C00BCE2AFC0FE641E7235E2EC6}"
 TT_DIR="/opt/trusttunnel"
@@ -300,13 +300,13 @@ chmod 600 "$TT_DIR/credentials.toml"
 chmod 600 "$TT_DIR/credentials.toml"
 chmod 644 "$TT_DIR/vpn.toml" "$TT_DIR/hosts.toml" "$TT_DIR/rules.toml"
 
-# The panel's connection log / top-destinations come from lines the endpoint
-# emits at DEBUG only ("Successfully connected to ...", "Tunnel closed
-# gracefully"). Lowering this to info silently empties those views, so debug is
-# the default. Set TT_LOG_LEVEL=info to stop recording destinations and user
-# agents — accepting that the Monitor tab's connection log goes empty.
+# TrustTunnel writes every event, connections included, at DEBUG; at INFO it
+# writes almost nothing. DEBUG on a busy server is ~80 000 lines an hour and a
+# record of where every user goes, so INFO is the default. Per-user traffic and
+# "who is online" do not depend on it. The panel's "Detailed connection log"
+# switch changes it later through a systemd drop-in.
 # The endpoint accepts only: info | debug | trace.
-TT_LOG_LEVEL="${TT_LOG_LEVEL:-debug}"
+TT_LOG_LEVEL="${TT_LOG_LEVEL:-info}"
 case "$TT_LOG_LEVEL" in
     info|debug|trace) ;;
     *) err "TT_LOG_LEVEL must be one of: info, debug, trace (got '$TT_LOG_LEVEL')" ;;
@@ -360,23 +360,18 @@ else
     git clone --depth 1 "$PANEL_REPO" tt-panel-install || err "Failed to clone panel repo"
 fi
 
-cp tt-panel-install/auth.py $PANEL_DIR/
-cp tt-panel-install/collector.py $PANEL_DIR/
-cp tt-panel-install/config.py $PANEL_DIR/
-cp tt-panel-install/database.py $PANEL_DIR/
-cp tt-panel-install/main.py $PANEL_DIR/
-cp tt-panel-install/network.py $PANEL_DIR/
-cp -r tt-panel-install/frontend $PANEL_DIR/
-cp -r tt-panel-install/routes $PANEL_DIR/
-cp -r tt-panel-install/services $PANEL_DIR/
-cp -r tt-panel-install/static $PANEL_DIR/
+for f in auth.py collector.py config.py database.py main.py network.py requirements.txt frontend routes services static; do
+    rm -rf "${PANEL_DIR:?}/$f"; cp -a "tt-panel-install/$f" "$PANEL_DIR/$f"
+done
+install -m 700 tt-panel-install/scripts/deploy.sh "$PANEL_DIR/deploy.sh"
+echo "$(git -C tt-panel-install rev-parse --short HEAD) $(date +%Y-%m-%d)" > "$PANEL_DIR/VERSION"
 rm -rf /tmp/tt-panel-install
 
 if [ ! -d "$PANEL_DIR/venv" ]; then
     log "Creating Python venv..."
     python3 -m venv $PANEL_DIR/venv
 fi
-$PANEL_DIR/venv/bin/pip install fastapi uvicorn
+$PANEL_DIR/venv/bin/pip install -q -r "$PANEL_DIR/requirements.txt"
 
 log "Creating panel systemd service..."
 cat > /etc/systemd/system/tt-admin.service << EOF
@@ -399,7 +394,8 @@ Environment=TT_PANEL_PORT=$PANEL_PORT
 Environment=TT_PANEL_TLS=off
 Environment=TT_BEHIND_PROXY=1
 Environment=TT_PANEL_PATH=$PANEL_PATH
-# Disable third-party geolocation of client IPs:
+# Client IPs are located with a local DB-IP database (~70 MB, refreshed
+# monthly); nothing is sent to third parties. To skip the download:
 # Environment=TT_GEO_LOOKUP=0
 
 # Hardening. The panel still needs systemctl/certbot, so it stays root, but the
@@ -415,40 +411,18 @@ RestrictSUIDSGID=true
 RestrictRealtime=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-log "Creating deploy script..."
-cat > $PANEL_DIR/deploy.sh << 'DEPLOYEOF'
-#!/bin/bash
-set -euo pipefail
-umask 077
-cd /tmp
-rm -rf tt-panel-deploy
-# Fail loudly: silently continuing used to copy from a directory that never existed.
-git clone --depth 1 https://github.com/maksym8787/tt-panel.git tt-panel-deploy \
-    || { echo "Clone failed, keeping the current deployment" >&2; exit 1; }
-cp tt-panel-deploy/auth.py /opt/trusttunnel-panel/
-cp tt-panel-deploy/collector.py /opt/trusttunnel-panel/
-cp tt-panel-deploy/config.py /opt/trusttunnel-panel/
-cp tt-panel-deploy/database.py /opt/trusttunnel-panel/
-cp tt-panel-deploy/main.py /opt/trusttunnel-panel/
-cp tt-panel-deploy/network.py /opt/trusttunnel-panel/
-cp -r tt-panel-deploy/frontend /opt/trusttunnel-panel/
-cp -r tt-panel-deploy/routes /opt/trusttunnel-panel/
-cp -r tt-panel-deploy/services /opt/trusttunnel-panel/
-cp -r tt-panel-deploy/static /opt/trusttunnel-panel/
-rm -rf /opt/trusttunnel-panel/__pycache__ /opt/trusttunnel-panel/frontend/__pycache__ /opt/trusttunnel-panel/routes/__pycache__ /opt/trusttunnel-panel/services/__pycache__
-rm -rf /tmp/tt-panel-deploy
-# panel.json holds the admin hash and VPN passwords; keep it owner-only.
-chmod 700 /opt/trusttunnel-panel
-chmod 600 /opt/trusttunnel-panel/panel.json 2>/dev/null || true
-systemctl restart tt-admin
-echo "Deployed at $(date)"
-DEPLOYEOF
-chmod +x $PANEL_DIR/deploy.sh
+# deploy.sh was installed from the repository above: it updates the panel
+# from GitHub and rolls back by itself if the new version does not start.
 
 log "Installing the certbot deploy hook..."
 # certbot.timer renews on its own schedule and nothing would copy the result
@@ -457,12 +431,22 @@ log "Installing the certbot deploy hook..."
 mkdir -p /etc/letsencrypt/renewal-hooks/deploy
 cat > /etc/letsencrypt/renewal-hooks/deploy/trusttunnel.sh << HOOKEOF
 #!/bin/bash
-# RENEWED_LINEAGE is set by certbot to /etc/letsencrypt/live/<name>
-[ -n "\$RENEWED_LINEAGE" ] || exit 0
-install -m 644 "\$RENEWED_LINEAGE/fullchain.pem" $TT_DIR/certs/cert.pem || exit 1
-install -m 600 "\$RENEWED_LINEAGE/privkey.pem" $TT_DIR/certs/key.pem || exit 1
-systemctl restart trusttunnel
-systemctl restart tt-admin
+# Installs a renewed certificate without dropping tunnels: the endpoint
+# re-reads its TLS hosts on SIGHUP. It panics on a broken cert/key pair, so the
+# pair is checked first; a restart is the fallback only if the reload did not
+# take. RENEWED_LINEAGE is set by certbot to /etc/letsencrypt/live/<name>.
+set -u
+[ -n "\${RENEWED_LINEAGE:-}" ] || exit 0
+D=$TT_DIR/certs
+C="\$RENEWED_LINEAGE/fullchain.pem"; K="\$RENEWED_LINEAGE/privkey.pem"
+[ "\$(openssl x509 -in "\$C" -noout -pubkey)" = "\$(openssl pkey -in "\$K" -pubout)" ] || { echo "cert/key mismatch, not installing" >&2; exit 1; }
+install -m 644 "\$C" "\$D/cert.pem.new" && install -m 600 "\$K" "\$D/key.pem.new" || exit 1
+mv -f "\$D/cert.pem.new" "\$D/cert.pem" && mv -f "\$D/key.pem.new" "\$D/key.pem"
+want=\$(openssl x509 -in "\$D/cert.pem" -noout -fingerprint -sha256)
+name=\$(openssl x509 -in "\$D/cert.pem" -noout -subject | sed 's/.*CN *= *//')
+systemctl reload trusttunnel; sleep 2
+got=\$(echo | openssl s_client -connect 127.0.0.1:443 -servername "\$name" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)
+[ "\$got" = "\$want" ] || systemctl restart trusttunnel
 HOOKEOF
 chmod 700 /etc/letsencrypt/renewal-hooks/deploy/trusttunnel.sh
 

@@ -22,11 +22,21 @@ CREDS_TOML = TT_DIR / "credentials.toml"
 PLACEHOLDER_USER = "__no_users__"
 RULES_TOML = TT_DIR / "rules.toml"
 CERTS_DIR = TT_DIR / "certs"
+ENDPOINT_BIN = TT_DIR / "trusttunnel_endpoint"
+# Copies of the config files from the last restart that came up healthy. A
+# restart that fails puts these back, so a bad edit cannot keep the VPN (and
+# with it the panel, which is only reachable through the VPN's reverse proxy)
+# down.
+LAST_GOOD_DIR = TT_DIR / ".last-good"
+# systemd drop-in that sets the endpoint's log level (see services/loglevel.py).
+LOGLEVEL_DROPIN = "/etc/systemd/system/trusttunnel.service.d/10-loglevel.conf"
 LOG_FILE = Path(os.environ.get("TT_LOG_FILE", "/var/log/trusttunnel.log"))
 
 PANEL_DIR = Path(os.environ.get("TT_PANEL_DIR", "/opt/trusttunnel-panel"))
 PANEL_DB = PANEL_DIR / "panel.json"
 STATS_DB = PANEL_DIR / "stats.db"
+# Local DB-IP Lite databases (see network.py); no client IP leaves the server.
+GEO_DIR = PANEL_DIR / "geo"
 PANEL_PORT = int(os.environ.get("TT_PANEL_PORT", "8443"))
 METRICS_URL = os.environ.get("TT_METRICS_URL", "http://127.0.0.1:1987/metrics")
 # Per-user JSON served on the same listener as /metrics (endpoint 1.1.0+,
@@ -59,7 +69,8 @@ ALLOW_INSECURE_HTTP = _env_flag("TT_ALLOW_INSECURE_HTTP")
 # auto = TLS when certs exist; off = plain HTTP (the endpoint's reverse proxy
 # terminates TLS on 443 and speaks HTTP/1.1 to the origin).
 PANEL_TLS = os.environ.get("TT_PANEL_TLS", "auto").strip().lower()
-# ip-api.com geolocation for connection logs. Sends client IPs to a third party.
+# Geolocation of client IPs from a local database. Nothing is sent anywhere;
+# set TT_GEO_LOOKUP=0 to skip downloading the database altogether.
 GEO_LOOKUP_ENABLED = _env_flag("TT_GEO_LOOKUP", True)
 
 def _normalize_base_path(raw: str) -> str:
@@ -76,6 +87,16 @@ def _normalize_base_path(raw: str) -> str:
 # blank page. Used together with the endpoint's [reverse_proxy] so the panel is
 # reachable on 443 without looking like a panel.
 PANEL_BASE_PATH = _normalize_base_path(os.environ.get("TT_PANEL_PATH", ""))
+
+def _read_version() -> str:
+    """Panel build, written by deploy.sh as `<short sha> <date>`."""
+    try:
+        return (PANEL_DIR / "VERSION").read_text().strip()[:64] or "dev"
+    except OSError:
+        return "dev"
+
+
+PANEL_VERSION = _read_version()
 
 DOMAIN = None
 _ssl_configured = False

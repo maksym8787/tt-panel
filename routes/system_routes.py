@@ -1,12 +1,18 @@
 import asyncio
+import re
 import subprocess
 
 from fastapi import HTTPException, Request
 
 from auth import load_panel_db, update_panel_db, require_auth
+import config
 from config import VPN_TOML, RULES_TOML, HOSTS_TOML, LOG_FILE, logger
 from services import (
     get_domain, _do_cert_renewal, apply_reload_now, schedule_reload, _log_restart,
+)
+from services.reload import (
+    safe_sighup, validate_vpn_text, validate_rules_text, pending_info, apply_settings,
+    APPLY_MODES,
 )
 from routes import app
 
@@ -18,9 +24,33 @@ CLIENT_NAME_MAX = 64
 async def apply_reload(request: Request):
     await require_auth(request)
     result = await asyncio.to_thread(apply_reload_now)
+    if result.get("rolled_back"):
+        raise HTTPException(409, "The endpoint did not start with the new settings and was restored "
+                                 "to the last working configuration: " + (result.get("error") or ""))
     if not result.get("ok"):
-        raise HTTPException(500, "Service restart failed: " + (result.get("error") or "unknown"))
+        raise HTTPException(500, "Not applied: " + (result.get("error") or "unknown"))
     return {"ok": True}
+
+
+def endpoint_version() -> str:
+    try:
+        r = subprocess.run([str(config.ENDPOINT_BIN), "--version"], capture_output=True, text=True, timeout=5)
+        return (r.stdout or "").strip().split()[-1] if r.returncode == 0 and r.stdout.strip() else ""
+    except Exception:
+        return ""
+
+
+def _version_tuple(v):
+    try:
+        return tuple(int(x) for x in v.split("-")[0].split(".")[:3])
+    except ValueError:
+        return (0,)
+
+
+@app.get("/api/version")
+async def version(request: Request):
+    await require_auth(request)
+    return {"panel": config.PANEL_VERSION, "endpoint": await asyncio.to_thread(endpoint_version)}
 
 
 @app.post("/api/cert/renew")
@@ -103,47 +133,61 @@ async def update_settings(filename: str, request: Request):
         raise HTTPException(400, "content too large")
 
     def _write():
-        from services.toml_settings import _atomic_write_text, _backup, _parse_toml_file
+        from services.toml_settings import _atomic_write_text, _backup
         target = allowed[filename]
         _backup(target)
         _atomic_write_text(target, content)
-        # Surface a syntax error immediately instead of letting the service fail to start.
-        try:
-            _parse_toml_file(target)
-        except Exception as e:
-            return str(e)
-        return None
 
-    err = await asyncio.to_thread(_write)
+    # Check before writing: a file the endpoint cannot start with would take
+    # the VPN, and with it this panel, down at the next restart.
+    check = validate_vpn_text if filename == "vpn_toml" else validate_rules_text
+    err = check(content)
     if err:
-        return {"ok": True, "warning": "Saved, but the file does not parse as TOML: " + err}
+        raise HTTPException(400, err)
+    await asyncio.to_thread(_write)
     schedule_reload("config_change:" + filename)
     return {"ok": True}
 
 
+_LEVEL_RE = re.compile(r"\[(TRACE|DEBUG|INFO|WARN|WARNING|ERROR)\]|\b(TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\b")
+_LEVEL_ORDER = {"TRACE": 0, "DEBUG": 1, "INFO": 2, "WARN": 3, "WARNING": 3, "ERROR": 4, "CRITICAL": 4}
+
+
 @app.get("/api/logs")
-async def get_logs(request: Request, lines: int = 100):
+async def get_logs(request: Request, lines: int = 200, source: str = "endpoint",
+                   level: str = "", q: str = ""):
+    """Recent log lines, optionally filtered by minimum level and a substring."""
     await require_auth(request)
-    lines = max(1, min(lines, 1000))
+    lines = max(1, min(lines, 2000))
+    unit = "tt-admin" if source == "panel" else "trusttunnel"
+    min_level = _LEVEL_ORDER.get(level.upper(), -1)
+    needle = q.strip().lower()[:200]
 
     def _read():
+        # Read more than asked when filtering, then keep the newest matches.
+        scan = lines if (min_level < 0 and not needle) else min(lines * 20, 20000)
         try:
-            if LOG_FILE.exists() and LOG_FILE.stat().st_size > 0:
-                r = subprocess.run(["tail", "-n", str(lines), str(LOG_FILE)], capture_output=True, text=True, timeout=10)
-                if r.stdout.strip():
-                    return r.stdout
-            r2 = subprocess.run(
-                ["journalctl", "-u", "trusttunnel", "--no-pager", "-q", "-n", str(lines)],
-                capture_output=True, text=True, timeout=10
-            )
-            if r2.returncode == 0 and r2.stdout.strip():
-                return r2.stdout
-            return "(no log data available)"
+            r = subprocess.run(["journalctl", "-u", unit, "--no-pager", "-q", "-n", str(scan), "-o", "short-iso"],
+                               capture_output=True, text=True, timeout=15)
+            out = r.stdout.splitlines() if r.returncode == 0 else []
         except Exception as e:
             logger.error("Log read error: %s", e)
-            return "Error reading logs"
+            return [], "Error reading logs"
+        kept = []
+        for line in out:
+            if needle and needle not in line.lower():
+                continue
+            m = _LEVEL_RE.search(line)
+            lvl = (m.group(1) or m.group(2)).upper() if m else ""
+            if min_level >= 0 and _LEVEL_ORDER.get(lvl, 2) < min_level:
+                continue
+            kept.append({"t": line, "l": "WARN" if lvl == "WARNING" else ("ERROR" if lvl == "CRITICAL" else lvl)})
+        return kept[-lines:], ""
 
-    return {"logs": await asyncio.to_thread(_read)}
+    rows, err = await asyncio.to_thread(_read)
+    return {"lines": rows, "error": err, "source": unit,
+            # kept for older clients
+            "logs": "\n".join(x["t"] for x in rows) or ("(no log data available)" if not err else err)}
 
 
 @app.post("/api/service/{action}")
@@ -151,18 +195,51 @@ async def control_service(action: str, request: Request):
     await require_auth(request)
     if action not in ("restart", "stop", "start", "reload"):
         raise HTTPException(400)
+    if action == "stop" and config.BEHIND_PROXY:
+        # The panel lives behind the endpoint: stopping it would cut off the
+        # panel too, and the only way back would be SSH.
+        raise HTTPException(409, "Stopping the VPN would also cut off this panel (it is served through "
+                                 "the VPN). Use Restart, or stop it over SSH.")
+    if action == "restart":
+        res = await asyncio.to_thread(apply_reload_now, "manual_restart")
+        if res.get("rolled_back"):
+            raise HTTPException(409, "Restart failed and the last working configuration was restored: "
+                                + (res.get("error") or ""))
+        if not res.get("ok"):
+            raise HTTPException(500, "Restart failed: " + (res.get("error") or "unknown"))
+        return {"ok": True, "output": "Service restarted"}
+    if action == "reload":
+        ok, err = await asyncio.to_thread(safe_sighup)
+        if not ok:
+            raise HTTPException(400, "Not reloaded: " + err)
+        return {"ok": True, "output": "TLS hosts reloaded"}
 
     def _run():
         try:
             r = subprocess.run(["systemctl", action, "trusttunnel"], capture_output=True, text=True, timeout=15)
-            if r.returncode == 0 and action in ("restart", "start"):
-                _log_restart("manual_" + action)
+            if r.returncode == 0 and action == "start":
+                _log_restart("manual_start")
             return {"ok": r.returncode == 0, "output": "Service action completed" if r.returncode == 0 else "Service action failed"}
         except Exception as e:
             logger.error("Service %s error: %s", action, e)
             raise HTTPException(500, "Service action failed")
 
     return await asyncio.to_thread(_run)
+
+
+@app.get("/api/pending-reload")
+async def pending_reload_status(request: Request):
+    """What is waiting for a restart, and how many tunnels that would drop."""
+    await require_auth(request)
+    from collector import fetch_live_metrics
+    pr = await asyncio.to_thread(pending_info)
+    mode, hour = await asyncio.to_thread(apply_settings)
+    sessions = 0
+    if pr:
+        live = await asyncio.to_thread(fetch_live_metrics)
+        sessions = int(live.get("client_sessions", 0) or 0)
+    return {"pending": bool(pr), "since": (pr or {}).get("since"), "detail": (pr or {}).get("detail", ""),
+            "mode": mode, "night_hour": hour, "sessions": sessions}
 
 
 @app.get("/api/restart-history")
@@ -184,10 +261,16 @@ async def get_panel_settings(request: Request):
         "max_log_mb": 50,
         # Shown as the server's name in the client app; empty means the domain.
         "client_name": "",
+        "apply_mode": "auto",
+        "night_hour": 4,
+        "conn_retention_days": 7,
     }
     settings = db.get("panel_settings", {})
     for k, v in defaults.items():
         settings.setdefault(k, v)
+    from services.loglevel import current_level
+    settings["detailed_log"] = (await asyncio.to_thread(current_level)) == "debug"
+    settings["behind_proxy"] = bool(config.BEHIND_PROXY)
     return {"settings": settings}
 
 
@@ -213,6 +296,14 @@ async def update_panel_settings(request: Request):
         updates["max_history_days"] = _clamped_int(body, "max_history_days", 1, 365)
     if "max_log_mb" in body:
         updates["max_log_mb"] = _clamped_int(body, "max_log_mb", 5, 500)
+    if "apply_mode" in body:
+        if body["apply_mode"] not in APPLY_MODES:
+            raise HTTPException(400, "apply_mode must be one of: " + ", ".join(APPLY_MODES))
+        updates["apply_mode"] = body["apply_mode"]
+    if "night_hour" in body:
+        updates["night_hour"] = _clamped_int(body, "night_hour", 0, 23)
+    if "conn_retention_days" in body:
+        updates["conn_retention_days"] = _clamped_int(body, "conn_retention_days", 1, 365)
     if "client_name" in body:
         name = str(body["client_name"] or "").strip()
         if len(name) > CLIENT_NAME_MAX:
@@ -231,6 +322,20 @@ async def update_panel_settings(request: Request):
     # other setting change should have no side effects on /etc.
     if "max_log_mb" in body:
         await asyncio.to_thread(_apply_log_rotation, settings)
+    if "detailed_log" in body:
+        from services.loglevel import set_level, current_level
+        want = "debug" if body["detailed_log"] else "info"
+        if await asyncio.to_thread(current_level) != want:
+            err = await asyncio.to_thread(set_level, want)
+            if err:
+                raise HTTPException(500, "Could not change the log level: " + err)
+            schedule_reload("log_level:" + want)
+        settings["detailed_log"] = want == "debug"
+    if "apply_mode" in body and body["apply_mode"] == "auto":
+        # Switching back to automatic applies whatever was waiting.
+        from services.reload import is_reload_pending
+        if await asyncio.to_thread(is_reload_pending):
+            schedule_reload("")
     return {"ok": True, "settings": settings}
 
 
@@ -264,6 +369,8 @@ async def get_telegram(request: Request):
     safe = {k: v for k, v in cfg.items() if k != "bot_token"}
     safe["bot_token_set"] = bool(cfg.get("bot_token"))
     safe["defaults"] = {k: v for k, v in DEFAULTS.items() if k != "bot_token"}
+    from services.notify import peer_status
+    safe["peer_status"] = peer_status()
     return {"telegram": safe}
 
 
@@ -279,6 +386,8 @@ async def update_telegram(request: Request):
             updates[key] = bool(body[key])
     if "chat_id" in body:
         updates["chat_id"] = str(body["chat_id"]).strip()[:64]
+    if "alert_peer_down" in body:
+        updates["alert_peer_down"] = bool(body["alert_peer_down"])
     # an empty token means "keep the stored one"; "-" clears it
     if body.get("bot_token"):
         token = str(body["bot_token"]).strip()
@@ -379,3 +488,62 @@ async def cleanup_logs(request: Request):
         return {"ok": True, "cleaned": cleaned}
 
     return await asyncio.to_thread(_run)
+
+
+@app.post("/api/telegram/check-peers")
+async def check_peers_now(request: Request):
+    await require_auth(request)
+    from services.notify import check_peers, peer_status
+    await asyncio.to_thread(check_peers)
+    return {"peer_status": peer_status()}
+
+
+# ── Subscription (endpoint 1.3.1+) ───────────────────────────────
+
+@app.get("/api/subscription")
+async def get_subscription(request: Request):
+    await require_auth(request)
+    from services.toml_settings import parse_subscription
+    ver = await asyncio.to_thread(endpoint_version)
+    sub = await asyncio.to_thread(parse_subscription) or {}
+    domain = get_domain()
+    return {
+        "supported": _version_tuple(ver) >= (1, 3, 1),
+        "endpoint_version": ver,
+        "enabled": bool(sub.get("enabled")),
+        "path": sub.get("path", "/subscription"),
+        "name": sub.get("name", ""),
+        "hostname": sub.get("hostname", domain),
+        "url": "https://%s%s" % (sub.get("hostname", domain), sub.get("path", "/subscription")),
+    }
+
+
+@app.put("/api/subscription")
+async def put_subscription(request: Request):
+    await require_auth(request)
+    from services.toml_settings import save_subscription
+    ver = await asyncio.to_thread(endpoint_version)
+    if _version_tuple(ver) < (1, 3, 1):
+        raise HTTPException(400, "Subscriptions need endpoint 1.3.1 or newer (this one is %s)" % (ver or "unknown"))
+    body = await request.json()
+    domain = get_domain()
+    path = str(body.get("path") or "/subscription")
+    if config.PANEL_BASE_PATH and (path == config.PANEL_BASE_PATH or path.startswith(config.PANEL_BASE_PATH + "/")):
+        raise HTTPException(400, "The subscription path must not overlap the panel's path")
+    try:
+        await asyncio.to_thread(save_subscription, bool(body.get("enabled")), path,
+                                str(body.get("name") or ""), domain, "%s:443" % domain)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    # The endpoint re-reads [subscription] on SIGHUP: no tunnel is dropped.
+    ok, err = await asyncio.to_thread(safe_sighup)
+    if not ok:
+        raise HTTPException(500, "Saved, but the endpoint did not reload it: " + err)
+    return {"ok": True}
+
+
+@app.get("/api/geo-status")
+async def geo_status_route(request: Request):
+    await require_auth(request)
+    from network import geo_status
+    return geo_status()

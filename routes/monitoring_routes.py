@@ -11,7 +11,7 @@ from database import get_db
 from network import rdns_lookup_cached, enrich_with_geo
 from services import (
     parse_credentials, get_service_status, get_cert_days_remaining,
-    get_server_ip, get_vps_resources, get_domain, is_reload_pending,
+    get_server_ip, get_vps_resources, get_domain,
 )
 from routes import app
 
@@ -57,12 +57,6 @@ async def active_ips(request: Request):
 
     ips = await asyncio.to_thread(_enrich)
     return {"active_ips": ips}
-
-
-@app.get("/api/pending-reload")
-async def pending_reload_status(request: Request):
-    await require_auth(request)
-    return {"pending": is_reload_pending()}
 
 
 @app.get("/api/status")
@@ -210,55 +204,39 @@ async def monitoring_conn_timeline(request: Request, hours: int = 24):
 
 @app.get("/api/monitoring/online")
 async def monitoring_online(request: Request):
+    """Who is connected right now, by user.
+
+    Built from the endpoint's per-user counters, which work at any log level.
+    "Recently active" adds users seen in the last hour from stored history.
+    """
     await require_auth(request)
-    live = await asyncio.to_thread(fetch_live_metrics)
+    live, clients = await asyncio.gather(
+        asyncio.to_thread(fetch_live_metrics), asyncio.to_thread(fetch_client_stats))
     live_sessions = live.get("client_sessions", 0)
+    online = []
+    for c in clients or []:
+        if (c.get("sessions") or 0) > 0:
+            online.append({"username": c.get("username"), "ip": c.get("ip"),
+                           "sessions": int(c.get("sessions") or 0),
+                           "down": int(c.get("inbound") or 0), "up": int(c.get("outbound") or 0)})
+    online.sort(key=lambda u: (-u["sessions"], u["username"] or ""))
+    names = {u["username"] for u in online}
 
-    def _query():
-        # TrustTunnel's disconnect log lines carry only a client id, never the
-        # client IP, so a connect/disconnect pairing per IP is not possible.
-        # "Online" therefore means: this IP opened a connection very recently.
-        since = int(time.time()) - ONLINE_WINDOW
-        since_1h = int(time.time()) - 3600
+    def _recent():
+        since = int(time.time()) - 3600
         with get_db() as conn:
-            conn.execute("PRAGMA busy_timeout=5000")
             c = conn.cursor()
-            c.execute("""
-                SELECT client_ip, MAX(ts) as last_seen,
-                       GROUP_CONCAT(DISTINCT user_agent) as agents,
-                       GROUP_CONCAT(DISTINCT destination) as dests
-                FROM connections
-                WHERE ts > ? AND client_ip IS NOT NULL AND event='connect'
-                GROUP BY client_ip
-                ORDER BY last_seen DESC
-            """, (since,))
-            users = []
-            for row in c.fetchall():
-                agents = [a for a in (row[2] or "").split(",") if a]
-                dests = [d for d in (row[3] or "").split(",") if d]
-                users.append({"ip": row[0], "last_seen": row[1], "user_agents": agents[:3], "destinations": dests[:5]})
-            c.execute("""
-                SELECT client_ip, MAX(ts) as last_seen,
-                       GROUP_CONCAT(DISTINCT user_agent) as agents
-                FROM connections
-                WHERE ts > ? AND client_ip IS NOT NULL
-                GROUP BY client_ip
-                ORDER BY last_seen DESC LIMIT 50
-            """, (since_1h,))
-            recent = []
-            for row in c.fetchall():
-                agents = [a for a in (row[2] or "").split(",") if a]
-                recent.append({"ip": row[0], "last_seen": row[1], "user_agents": agents[:3]})
-        return users, recent
+            c.execute("""SELECT username, MAX(last_seen), MAX(last_ip) FROM client_usage_hourly
+                         WHERE last_seen >= ? AND username != ? GROUP BY username
+                         ORDER BY MAX(last_seen) DESC LIMIT 50""", (since, PLACEHOLDER_USER))
+            return [{"username": r[0], "last_seen": r[1], "ip": r[2]} for r in c.fetchall()
+                    if r[0] not in names]
 
-    users, recent = await asyncio.to_thread(_query)
-
-    def _enrich():
-        enrich_with_geo(users, "ip")
-        enrich_with_geo(recent, "ip")
-
-    await asyncio.to_thread(_enrich)
-    return {"live_sessions": live_sessions, "online_users": users, "recently_active": recent}
+    recent = await asyncio.to_thread(_recent)
+    await asyncio.to_thread(enrich_with_geo, online, "ip")
+    await asyncio.to_thread(enrich_with_geo, recent, "ip")
+    return {"live_sessions": live_sessions, "available": clients is not None,
+            "online_users": online, "recently_active": recent}
 
 
 @app.get("/api/monitoring/summary")

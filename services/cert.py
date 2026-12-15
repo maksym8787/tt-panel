@@ -24,7 +24,7 @@ def get_cert_days_remaining():
                 from email.utils import parsedate_to_datetime
                 exp = parsedate_to_datetime(date_str)
                 delta = exp - datetime.now(exp.tzinfo)
-                return {"days": delta.days, "date": date_str}
+                return {"days": delta.days, "date": date_str, "iso": exp.isoformat()}
     except Exception as e:
         logger.error("Certificate check error: %s", e)
     return None
@@ -38,27 +38,66 @@ _DOMAIN_RE = re.compile(r'^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9
                         r'(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$')
 
 
-def _install_cert_files(le_dir: Path) -> bool:
-    if not le_dir.exists():
-        return False
+def _fingerprint_file(path: Path) -> str:
+    try:
+        r = subprocess.run(["openssl", "x509", "-in", str(path), "-noout", "-fingerprint", "-sha256"],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip().split("=", 1)[-1] if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def served_fingerprint(domain: str) -> str:
+    """Fingerprint of the certificate the endpoint is serving right now."""
+    try:
+        r = subprocess.run(
+            ["openssl", "s_client", "-connect", "127.0.0.1:443", "-servername", domain],
+            input="", capture_output=True, text=True, timeout=10)
+        pem = r.stdout[r.stdout.find("-----BEGIN CERTIFICATE-----"):r.stdout.find("-----END CERTIFICATE-----") + 25]
+        if "BEGIN CERTIFICATE" not in pem:
+            return ""
+        r2 = subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha256"],
+                            input=pem, capture_output=True, text=True, timeout=10)
+        return r2.stdout.strip().split("=", 1)[-1] if r2.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _install_cert_files(le_dir: Path):
+    """Copy the Let's Encrypt pair into place atomically. Returns (changed, error)."""
+    from services.reload import _cert_matches_key
+    src_cert, src_key = le_dir / "fullchain.pem", le_dir / "privkey.pem"
+    if not src_cert.exists() or not src_key.exists():
+        return False, "no certificate in %s" % le_dir
+    err = _cert_matches_key(src_cert, src_key)
+    if err:
+        return False, err
     CERTS_DIR.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(str(CERTS_DIR), 0o700)
     except OSError:
         pass
-    shutil.copy2(str(le_dir / "fullchain.pem"), str(CERTS_DIR / "cert.pem"))
-    shutil.copy2(str(le_dir / "privkey.pem"), str(CERTS_DIR / "key.pem"))
-    try:
-        os.chmod(str(CERTS_DIR / "cert.pem"), 0o644)
-        os.chmod(str(CERTS_DIR / "key.pem"), 0o600)
-    except OSError:
-        pass
-    logger.info("Certs copied from %s to %s", le_dir, CERTS_DIR)
-    return True
+    dst_cert, dst_key = CERTS_DIR / "cert.pem", CERTS_DIR / "key.pem"
+    if dst_cert.exists() and dst_key.exists() and \
+            dst_cert.read_bytes() == src_cert.read_bytes() and dst_key.read_bytes() == src_key.read_bytes():
+        return False, ""
+    # Write both, then swap: the endpoint never sees a cert next to the old key.
+    for src, dst, mode in ((src_cert, dst_cert, 0o644), (src_key, dst_key, 0o600)):
+        tmp = dst.with_suffix(dst.suffix + ".new")
+        shutil.copyfile(str(src), str(tmp))
+        os.chmod(str(tmp), mode)
+    for dst in (dst_cert, dst_key):
+        os.replace(str(dst.with_suffix(dst.suffix + ".new")), str(dst))
+    logger.info("Certificate installed from %s", le_dir)
+    return True, ""
 
 
 def _restart_panel_later():
-    """uvicorn loads the cert once at boot, so the panel must restart to serve the new one."""
+    """Only when the panel serves TLS itself: uvicorn loads its cert once at boot."""
+    import config
+    if not config._ssl_configured:
+        return
+
     def _later():
         time.sleep(3)
         try:
@@ -67,6 +106,24 @@ def _restart_panel_later():
             logger.error("Failed to restart panel after cert renewal: %s", e)
 
     threading.Thread(target=_later, daemon=True).start()
+
+
+def activate_new_cert(domain: str):
+    """Make the endpoint serve the installed cert without dropping tunnels.
+
+    SIGHUP re-reads the TLS hosts (verified on 1.3.1: same PID, sessions kept).
+    If the served certificate still differs, fall back to a safe restart.
+    """
+    from services.reload import safe_sighup, apply_reload_now
+    want = _fingerprint_file(CERTS_DIR / "cert.pem")
+    ok, err = safe_sighup()
+    if ok and served_fingerprint(domain) == want:
+        return True, "Certificate renewed and loaded without interrupting connections"
+    logger.warning("Certificate not picked up by reload (%s); restarting", err or "old cert still served")
+    res = apply_reload_now("cert_renewal")
+    if res.get("ok") and served_fingerprint(domain) == want:
+        return True, "Certificate renewed (the VPN was restarted to load it)"
+    return False, "Certificate installed but not loaded: " + (res.get("error") or err or "unknown")
 
 
 def _do_cert_renewal(domain: str) -> dict:
@@ -78,42 +135,37 @@ def _do_cert_renewal(domain: str) -> dict:
     if not _renew_lock.acquire(blocking=False):
         return {"ok": False, "message": "A certificate renewal is already running"}
 
-    result = {"ok": False, "message": "Unknown error"}
     try:
-        subprocess.run(["systemctl", "stop", "trusttunnel"], timeout=30, capture_output=True)
-        time.sleep(2)
-        # No --force-renewal: certbot skips certs that are still fresh, which keeps
-        # us well clear of Let's Encrypt's duplicate-certificate rate limit.
-        r2 = subprocess.run(
+        # The endpoint listens on 443 only, so certbot's standalone server can
+        # take port 80 while the VPN keeps running. No --force-renewal: a cert
+        # that is still fresh is left alone (Let's Encrypt rate limits).
+        r = subprocess.run(
             ["certbot", "certonly", "--standalone", "-d", domain, "--non-interactive",
              "--agree-tos", "--register-unsafely-without-email", "--keep-until-expiring"],
-            capture_output=True, text=True, timeout=180
-        )
-        if r2.returncode == 0:
-            installed = _install_cert_files(Path("/etc/letsencrypt/live/%s" % domain))
-            _log_restart("cert_renewal")
-            result = {"ok": True, "message": "Certificate renewed and installed"
-                      if installed else "Certbot succeeded, but no certificate directory was found"}
-        else:
-            logger.error("Certbot failed (rc=%d): %s", r2.returncode, (r2.stderr or "")[:500])
-            result = {"ok": False, "message": "Certbot error (rc=%d)" % r2.returncode}
+            capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+            logger.error("Certbot failed (rc=%d): %s", r.returncode, (r.stderr or "")[:500])
+            return {"ok": False, "message": "Certbot error: " + " ".join(tail)[:300]}
+        changed, err = _install_cert_files(Path("/etc/letsencrypt/live/%s" % domain))
+        if err:
+            return {"ok": False, "message": err}
+        if not changed:
+            return {"ok": True, "message": "Certificate is still valid; nothing to renew"}
+        ok, msg = activate_new_cert(domain)
+        if ok:
+            _log_restart("cert_renewal", "reloaded" if "without" in msg else "restarted")
+            _restart_panel_later()
+        return {"ok": ok, "message": msg}
     except subprocess.TimeoutExpired:
-        result = {"ok": False, "message": "Certbot timed out"}
+        return {"ok": False, "message": "Certbot timed out"}
     except FileNotFoundError:
-        result = {"ok": False, "message": "certbot not found in PATH"}
+        return {"ok": False, "message": "certbot not found in PATH"}
     except Exception as e:
         logger.error("Certificate renewal error: %s", e)
-        result = {"ok": False, "message": "Renewal failed: " + type(e).__name__}
+        return {"ok": False, "message": "Renewal failed: " + type(e).__name__}
     finally:
-        try:
-            subprocess.run(["systemctl", "start", "trusttunnel"], timeout=30, capture_output=True)
-            logger.info("TrustTunnel restarted after cert renewal")
-        except Exception as e:
-            logger.error("CRITICAL: Failed to restart TrustTunnel after cert renewal: %s", e)
         _renew_lock.release()
-    if result["ok"]:
-        _restart_panel_later()
-    return result
 
 
 _last_cert_check = 0
@@ -136,12 +188,9 @@ def auto_renew_cert_if_needed():
         return
     days = cert_info.get("days", 999)
     if days <= renew_days:
-        local_hour = time.localtime().tm_hour
-        if local_hour < 3 or local_hour >= 5:
-            logger.info("Cert expires in %d days, will auto-renew at 03:00-05:00", days)
-            return
+        # Renewal no longer interrupts the VPN, so it need not wait for night.
         domain = get_domain()
-        logger.info("Auto-renewing certificate (expires in %d days, threshold=%d). VPN will be briefly stopped.", days, renew_days)
+        logger.info("Auto-renewing certificate (expires in %d days, threshold=%d)", days, renew_days)
         result = _do_cert_renewal(domain)
         if result["ok"]:
             logger.info("Auto-renewal succeeded: %s", result["message"])
