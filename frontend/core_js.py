@@ -157,6 +157,8 @@ function sw(on,onChange,label,desc,o){o=o||{};
   return h('button',{type:'button',className:'sw',role:'switch','aria-checked':String(!!on),disabled:!!o.disabled,id:o.id||null,onClick:function(e){onChange(!on,e.currentTarget)}},
     h('span',{className:'sw-t'}),h('span',{className:'grow'},h('div',{className:'sw-l'},label),desc?h('div',{className:'sw-d'},desc):null))}
 function fld(label,control,hint,id){return h('div',{className:'fld'},label?h('label',{for:id||null},label):null,control,hint?h('div',{className:'hint'},hint):null)}
+// pairs: [[label,value],...]; each pair is its own row (see .kv in the CSS)
+function kv(pairs,o){return h('dl',Object.assign({className:'kv'},o||{}),pairs.map(function(p){return h('div',null,h('dt',null,p[0]),h('dd',null,p[1]))}))}
 function card(title,body,o){o=o||{};
   return h('section',{className:'card'+(o.cls?' '+o.cls:''),id:o.id||null,'aria-label':title||null},
     title||o.acts?h('div',{className:'card-h'},o.icon?ic(o.icon,'i-sm'):null,title?h('h2',null,title):null,o.acts?h('div',{className:'acts'},o.acts):null):null,

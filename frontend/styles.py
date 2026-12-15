@@ -131,13 +131,14 @@ svg.i-lg{width:22px;height:22px}
 
 /* ── Grid ──────────────────────────────────────── */
 .g{display:grid;gap:12px;margin-bottom:12px}
-.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+/* two-up rows wrap with flex for the same Safari reason */
+.g2{display:flex;flex-wrap:wrap}.g2>*{flex:1 1 calc(50% - 6px);min-width:0}
 .g3{grid-template-columns:repeat(3,minmax(0,1fr))}
 .g4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
 @media (min-width:900px){.kpis{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (max-width:900px){.g3{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media (max-width:720px){.g2,.g3,.g4{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:720px){.g3,.g4{grid-template-columns:minmax(0,1fr)}.g2>*{flex-basis:100%}}
 .charts{display:grid;gap:12px;grid-template-columns:minmax(0,1fr);margin-bottom:12px}
 @media (min-width:1100px){.charts{grid-template-columns:repeat(2,minmax(0,1fr))}.charts>.card:last-child:nth-child(odd){grid-column:1/-1}}
 
@@ -174,9 +175,12 @@ svg.i-lg{width:22px;height:22px}
 @media (max-width:480px){.meter{grid-template-columns:56px 1fr}.meter-v{grid-column:1/-1;text-align:left;min-width:0;margin-top:-6px;color:var(--tx3)}}
 
 /* key/value */
-.kv{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;font-size:13px}
-.kv dt{color:var(--tx3)}
-.kv dd{font-family:var(--m);font-size:12.5px;text-align:right;overflow-wrap:anywhere}
+/* rows of flex, not a grid: a grid nested in the dashboard's card grid came
+   out shorter than its content in Safari, and the next card slid under it */
+.kv{display:flex;flex-direction:column;gap:8px;font-size:13px}
+.kv>div{display:flex;align-items:baseline;justify-content:space-between;gap:16px}
+.kv dt{color:var(--tx3);flex-shrink:0}
+.kv dd{font-family:var(--m);font-size:12.5px;text-align:right;overflow-wrap:anywhere;min-width:0}
 
 /* ── Buttons ───────────────────────────────────── */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 14px;border-radius:10px;border:1px solid var(--bd);background:var(--sf2);color:var(--tx);font-size:13px;font-weight:600;white-space:nowrap;transition:background .15s,border-color .15s,color .15s}

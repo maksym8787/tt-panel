@@ -53,7 +53,7 @@ function renderModal(){
     _focusOnce('md-user');
   }else if(m.t==='created'){
     c=[mHead(tf('user_created_n',{u:m.u}),t('user_created_sub')),
-      h('dl',{className:'kv',style:{marginBottom:'14px'}},h('dt',null,t('username')),h('dd',null,m.u),h('dt',null,t('password')),h('dd',null,m.p)),
+      kv([[t('username'),m.u],[t('password'),m.p]],{style:{marginBottom:'14px'}}),
       mFoot(btn(t('copy_password'),{icon:'copy',onClick:function(){copyText(m.p,t('password_copied'))}}),
         btn(t('config_toml'),{icon:'file',onClick:act(function(){return showCfg(m.u,'toml')})}),
         btn(t('btn_qr'),{icon:'qr',kind:'p',onClick:act(function(){return showCfg(m.u,'deeplink')})}))];
