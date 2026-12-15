@@ -65,8 +65,9 @@ function ipCell(ip,g){return ip?h('span',{className:'mono nowrap'},(g&&g.flag?g.
 function renderOnline(){
   var o=S.online;if(!o)return null;
   var rows=o.online_users||[];
+  var users=rows.filter(function(u){return !u.unauth}).length;
   var body=rows.length?rtable('online',[
-    {l:t('username'),full:true,r:function(u){return userCell(u.username,true)}},
+    {l:t('username'),full:true,r:function(u){return u.unauth?h('span',{className:'row muted',title:t('unauth_session_d')},h('span',{className:'dot'}),h('i',null,t('unauth_session'))):userCell(u.username,true)}},
     {l:t('ip_address'),r:function(u){return ipCell(u.ip,u.geo)}},
     {l:t('location'),r:function(u){return geoText(u.geo)||'—'}},
     {l:t('isp'),r:function(u){return h('span',{className:'dim'},(u.geo&&u.geo.isp)||'—')}},
@@ -75,7 +76,7 @@ function renderOnline(){
   var recent=(o.recently_active||[]);
   return card(t('online_users'),[body,recent.length?h('div',{style:{marginTop:'14px'}},h('div',{className:'lbl muted',style:{marginBottom:'8px'}},t('recently_active')),
     h('div',{className:'row-w'},recent.slice(0,24).map(function(u){return h('span',{className:'pill',title:u.ip||''},u.username+' · '+ago(u.last_seen))}))):null],
-    {icon:'users',acts:h('span',{className:'pill gn'},tf('n_online',{n:rows.length}))})}
+    {icon:'users',acts:h('span',{className:'pill gn'},tf('n_online',{n:users}))})}
 
 function renderPerUser(){
   var pu=S.perUser;if(!pu)return null;

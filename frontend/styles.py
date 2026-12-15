@@ -102,9 +102,11 @@ svg.i-lg{width:22px;height:22px}
 .ver{font-size:11px;color:var(--tx3);font-family:var(--m);padding:0 4px}
 
 /* logo: dark-text artwork on light surfaces, light-text artwork on dark */
-.logo-d{display:none}
-[data-theme="dark"] .logo-l{display:none}[data-theme="dark"] .logo-d{display:block}
-@media (prefers-color-scheme:dark){[data-theme="system"] .logo-l{display:none}[data-theme="system"] .logo-d{display:block}}
+/* !important: layout rules such as ".login-c img{display:block}" must not
+   bring the hidden variant back. */
+.logo-d{display:none!important}
+[data-theme="dark"] .logo-l{display:none!important}[data-theme="dark"] .logo-d{display:block!important}
+@media (prefers-color-scheme:dark){[data-theme="system"] .logo-l{display:none!important}[data-theme="system"] .logo-d{display:block!important}}
 .tools{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
 .tools>.in-w{flex:1 1 240px}
 .tools>select{flex:0 0 auto;width:auto}

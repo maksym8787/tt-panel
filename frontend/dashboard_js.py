@@ -12,7 +12,7 @@ function renderDash(){
   var s=S.status;
   if(!s)return h('div',null,pageHead(t('nav_dashboard')),h('div',{className:'g kpis'},skel(110,4)),skel(180),skel(160));
   var l=s.live||{},cert=s.certificate,sm=S.summary,up=s.service&&s.service.active;
-  var on=S.online&&S.online.online_users?S.online.online_users.length:null;
+  var on=S.online&&S.online.online_users?S.online.online_users.filter(function(u){return !u.unauth}).length:null;
   var days=cert?cert.days:null;
   var alerts=[];
   if(!up)alerts.push(banner('e','alert',[h('b',null,t('alert_service_down')),' ',t('alert_service_down_hint')],[btn(t('start'),{kind:'p',sm:true,icon:'power',onClick:act(startService)})]));

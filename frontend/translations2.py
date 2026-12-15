@@ -3,6 +3,7 @@ TRANSLATIONS2_JS = r'''
 // here also replaces an outdated wording there.
 (function(){
 var EN={
+  unauth_session:'not signed in',unauth_session_d:'A connection that has not authenticated: usually a client\u2019s spare or probing connection. It carries no traffic.',
   servers_t:'Servers',servers_d:'Your other TrustTunnel servers. This server watches them and, if enabled, keeps user accounts identical on all of them.',
   peer_up:'reachable, {ms} ms',peer_down:'not answering: {e}',peer_not_checked:'not checked yet',
   peer_synced:'synced {t}, {n} accounts',peer_sync_err:'sync failed: {e}',peer_not_synced:'not synced yet',
@@ -111,6 +112,7 @@ var EN={
   logs_info_level:'TrustTunnel logs at info level, so routine connections are not listed. Turn on the detailed connection log in Settings to see them.'
 };
 var RU={
+  unauth_session:'без авторизации',unauth_session_d:'Соединение, которое не прошло вход: обычно запасное или проверочное соединение клиента. Трафика через него нет.',
   servers_t:'Серверы',servers_d:'Ваши другие серверы TrustTunnel. Этот сервер следит за ними и, если включено, держит учётки пользователей одинаковыми на всех.',
   peer_up:'доступен, {ms} мс',peer_down:'не отвечает: {e}',peer_not_checked:'ещё не проверялся',
   peer_synced:'синхронизирован {t}, учёток: {n}',peer_sync_err:'ошибка синхронизации: {e}',peer_not_synced:'ещё не синхронизировался',

@@ -216,10 +216,13 @@ async def monitoring_online(request: Request):
     online = []
     for c in clients or []:
         if (c.get("sessions") or 0) > 0:
-            online.append({"username": c.get("username"), "ip": c.get("ip"),
+            # An empty username is a session that has not authenticated (yet):
+            # a client's spare or probing connection. It carries no traffic.
+            online.append({"username": c.get("username") or "", "unauth": not c.get("username"),
+                           "ip": c.get("ip"),
                            "sessions": int(c.get("sessions") or 0),
                            "down": int(c.get("inbound") or 0), "up": int(c.get("outbound") or 0)})
-    online.sort(key=lambda u: (-u["sessions"], u["username"] or ""))
+    online.sort(key=lambda u: (u["unauth"], -u["sessions"], u["username"]))
     names = {u["username"] for u in online}
 
     def _recent():
