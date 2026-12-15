@@ -35,6 +35,9 @@ path_mask = "/proxybee"
 def test_vpn_without_panel_proxy_is_refused():
     from services.reload import validate_vpn_text
     assert validate_vpn_text(GOOD_VPN) == ""
+    # What install.sh actually writes: the proxy hands every path to the panel.
+    assert validate_vpn_text(GOOD_VPN.replace('path_mask = "/proxybee"', 'path_mask = "/"')) == ""
+    assert "reverse_proxy" in validate_vpn_text(GOOD_VPN.replace('path_mask = "/proxybee"', 'path_mask = "/other"'))
     assert "reverse_proxy" in validate_vpn_text(GOOD_VPN.split("[reverse_proxy]")[0])
     assert "reverse_proxy" in validate_vpn_text(GOOD_VPN.replace("2053", "9999"))
     assert validate_vpn_text("listen_address = ") != ""

@@ -185,11 +185,15 @@ def validate_vpn_text(text: str) -> str:
     if config.BEHIND_PROXY and config.PANEL_BASE_PATH:
         rp = data.get("reverse_proxy") or {}
         addr = str(rp.get("server_address", ""))
-        if not rp or not addr.endswith(":%d" % config.PANEL_PORT) or \
-                rp.get("path_mask", "") != config.PANEL_BASE_PATH:
-            return ("vpn.toml: [reverse_proxy] must keep server_address = \"127.0.0.1:%d\" and "
-                    "path_mask = \"%s\" - it is the panel's only way in"
-                    % (config.PANEL_PORT, config.PANEL_BASE_PATH))
+        mask = "/" + str(rp.get("path_mask", "")).strip("/")
+        base = config.PANEL_BASE_PATH
+        # The installer uses "/" (the panel serves its own decoy for every
+        # other path); a mask equal to or above the panel's path works too.
+        covers = mask == "/" or base == mask or base.startswith(mask + "/")
+        if not rp or not addr.endswith(":%d" % config.PANEL_PORT) or not covers:
+            return ("vpn.toml: [reverse_proxy] must keep server_address = \"127.0.0.1:%d\" and a "
+                    "path_mask that covers \"%s\" - it is the panel's only way in"
+                    % (config.PANEL_PORT, base))
     sub = data.get("subscription")
     if sub is not None:
         if not isinstance(sub, dict):
