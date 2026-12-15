@@ -56,3 +56,80 @@ def test_prometheus_sums_label_series():
     from collector import parse_prometheus_metrics
     m = parse_prometheus_metrics('# HELP x\nclient_sessions{protocol_type="HTTP2"} 2\nclient_sessions{protocol_type="HTTP3"} 3\n')
     assert m["client_sessions"] == 5
+
+
+def test_changes_that_cancel_out_skip_the_restart(tt_dir, monkeypatch):
+    import os
+    from services import reload as rl
+    for f in rl.CONFIG_FILES:
+        f.write_text("# %s\n" % f.name)
+    pid = str(os.getpid())  # a live process, so /proc-style start time exists on Linux
+    monkeypatch.setattr(rl, "service_state", lambda: ("active", pid))
+    started = {"t": 0.0}
+    real_stat = os.stat
+    monkeypatch.setattr(rl.os, "stat", lambda p, *a, **k: type("S", (), {"st_mtime": started["t"]})()
+                        if str(p).startswith("/proc/") else real_stat(p, *a, **k))
+    restarts = []
+    monkeypatch.setattr(rl, "restart_safely", lambda: restarts.append(1) or (True, "", False))
+    rl.snapshot_last_good()
+
+    rl._set_pending("user_add:x, user_delete:x")
+    assert rl._apply("config_change").get("noop") is True
+    assert not restarts and not rl.is_reload_pending()
+
+    # a log level change is not in the files: it still restarts
+    rl._set_pending("log_level:info")
+    rl._apply("config_change")
+    assert restarts == [1]
+
+    # a real difference restarts
+    rl.CREDS_TOML.write_text("# changed\n")
+    rl._set_pending("user_add:y")
+    rl._apply("config_change")
+    assert restarts == [1, 1]
+
+    # a snapshot older than the running process is not trusted
+    rl.CREDS_TOML.write_text("# %s\n" % rl.CREDS_TOML.name)
+    started["t"] = 4e9
+    rl._set_pending("user_delete:y")
+    rl._apply("config_change")
+    assert restarts == [1, 1, 1]
+
+
+def test_rollback_keeps_accounts_when_other_files_suffice(tt_dir, monkeypatch):
+    from services import reload as rl
+    for f in rl.CONFIG_FILES:
+        f.write_text("# good %s\n" % f.name)
+    rl.snapshot_last_good()
+    rl.VPN_TOML.write_text("# broken\n")
+    rl.CREDS_TOML.write_text("# new accounts\n")
+    monkeypatch.setattr(rl, "validate_all", lambda: "")
+    monkeypatch.setattr(rl, "_systemctl", lambda *a, **k: (True, ""))
+    health = iter([False, True])                     # fails with new files, fine after step 1
+    monkeypatch.setattr(rl, "_wait_healthy", lambda *a, **k: next(health))
+    monkeypatch.setattr("services.notify.notify_event", lambda *a, **k: None)
+    paused = []
+    monkeypatch.setattr("services.sync.pause_for_rollback", lambda: paused.append(1))
+    ok, err, rolled = rl.restart_safely()
+    assert not ok and rolled
+    assert rl.VPN_TOML.read_text() == "# good vpn.toml\n"
+    assert rl.CREDS_TOML.read_text() == "# new accounts\n", "accounts must survive"
+    assert not paused
+
+
+def test_rollback_of_accounts_pauses_sync(tt_dir, monkeypatch):
+    from services import reload as rl
+    for f in rl.CONFIG_FILES:
+        f.write_text("# good %s\n" % f.name)
+    rl.snapshot_last_good()
+    rl.CREDS_TOML.write_text("# new accounts\n")
+    monkeypatch.setattr(rl, "validate_all", lambda: "")
+    monkeypatch.setattr(rl, "_systemctl", lambda *a, **k: (True, ""))
+    health = iter([False, True])                     # step 1 has nothing to restore
+    monkeypatch.setattr(rl, "_wait_healthy", lambda *a, **k: next(health))
+    monkeypatch.setattr("services.notify.notify_event", lambda *a, **k: None)
+    paused = []
+    monkeypatch.setattr("services.sync.pause_for_rollback", lambda: paused.append(1))
+    ok, err, rolled = rl.restart_safely()
+    assert rolled and paused == [1]
+    assert rl.CREDS_TOML.read_text() == "# good credentials.toml\n"

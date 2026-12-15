@@ -348,7 +348,8 @@ def _apply_log_rotation(settings):
             if rotated.exists():
                 rotated.unlink()
             LOG_FILE.rename(rotated)
-            subprocess.run(["systemctl", "reload", "trusttunnel"], timeout=5, capture_output=True)
+            from services.reload import safe_sighup
+            safe_sighup()
     except Exception as e:
         logger.error("Log rotation error: %s", e)
     try:
@@ -527,7 +528,7 @@ async def put_subscription(request: Request):
         raise HTTPException(400, "Subscriptions need endpoint 1.3.1 or newer (this one is %s)" % (ver or "unknown"))
     body = await request.json()
     domain = get_domain()
-    path = str(body.get("path") or "/subscription")
+    path = "/" + str(body.get("path") or "/subscription").strip().strip("/")
     if config.PANEL_BASE_PATH and (path == config.PANEL_BASE_PATH or path.startswith(config.PANEL_BASE_PATH + "/")):
         raise HTTPException(400, "The subscription path must not overlap the panel's path")
     try:

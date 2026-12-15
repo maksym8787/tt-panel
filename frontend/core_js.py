@@ -23,7 +23,7 @@ var S={auth:false,setup:false,setupLocked:false,totp:false,minPwLen:12,loading:t
   toasts:[],modal:null,menu:null,dbSize:null,connTimeline:null,perUser:null,perUser24:null,loginSecurity:null,
   telegram:null,monPeriod:24,pending:null,userFilter:'',userSort:'name_asc',monLoading:false,
   structuredSettings:null,panelSettings:null,sessions:null,totpOn:false,subscription:null,version:null,geo:null,
-  logs:null,logsLoading:false,logSrc:'endpoint',logLevel:'',logQ:'',logLines:300,logAuto:false,
+  logs:null,logsLoading:false,logSrc:'endpoint',logLevel:'',logQ:'',logLines:500,logAuto:false,
   lang:_ls('tt_lang')||((navigator.language||'').toLowerCase().indexOf('ru')===0?'ru':'en'),
   theme:_ls('tt_theme')||'system',online_:navigator.onLine!==false,installEvt:null,lastActivity:Date.now()};
 function _ls(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){return null}}
@@ -440,8 +440,8 @@ function renderApp(){
           n.id==='settings'&&pend?h('span',{className:'count',style:{background:'var(--or-bg)',color:'var(--or)'}},'!'):null)})),
       h('div',{className:'side-foot'},
         S.installEvt?btn(t('install_app'),{icon:'install',sm:true,kind:'g',onClick:installApp}):null,
-        h('div',{className:'row-w'},prefsControls()),
-        h('div',{className:'row'},btn(t('change_admin_pw'),{icon:'key',sm:true,kind:'g',onClick:chgAdmin}),h('span',{className:'sp'}),btn(t('logout'),{icon:'logout',sm:true,kind:'g',icOnly:true,onClick:doLogout})),
+        h('div',{className:'side-prefs'},prefsControls()),
+        h('div',{className:'side-acct'},btn(t('change_admin_pw'),{icon:'key',sm:true,kind:'g',onClick:chgAdmin,title:t('change_admin_pw'),lblCls:'ellipsis'}),btn(t('logout'),{icon:'logout',sm:true,kind:'g',icOnly:true,onClick:doLogout})),
         h('div',{className:'ver'},'panel '+((S.version&&S.version.panel)||'')+(S.version&&S.version.endpoint?' · endpoint '+S.version.endpoint:'')))),
     h('div',{className:'main'},
       h('header',{className:'top'},

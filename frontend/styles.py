@@ -34,7 +34,7 @@ CSS = (
   --r-sm:8px;--r:12px;--r-lg:16px;
   --f:system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;
   --m:ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;
-  --side-w:248px;--bnav-h:64px;--top-h:56px;
+  --side-w:276px;--bnav-h:64px;--top-h:56px;
   --sat:env(safe-area-inset-top,0px);--sab:env(safe-area-inset-bottom,0px);
   --sal:env(safe-area-inset-left,0px);--sar:env(safe-area-inset-right,0px);
 }
@@ -99,6 +99,11 @@ svg.i-lg{width:22px;height:22px}
 .nav a[aria-current="page"]{background:var(--ac-bg);color:var(--ac)}
 .nav .count{margin-left:auto;font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;background:var(--sf3);color:var(--tx2)}
 .side-foot{margin-top:auto;display:flex;flex-direction:column;gap:8px;padding-top:14px;border-top:1px solid var(--bd)}
+.side-prefs{display:grid;grid-template-columns:auto 1fr;gap:8px}
+.side-prefs .seg{width:100%}.side-prefs .seg button{flex:1}
+.side-acct{display:flex;align-items:center;gap:4px;min-width:0}
+.side-acct>.btn:first-child{flex:1;min-width:0;justify-content:flex-start}
+.side-acct>.btn:first-child span{overflow:hidden;text-overflow:ellipsis}
 .ver{font-size:11px;color:var(--tx3);font-family:var(--m);padding:0 4px}
 
 /* logo: dark-text artwork on light surfaces, light-text artwork on dark */
@@ -119,7 +124,9 @@ svg.i-lg{width:22px;height:22px}
 .ph .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 @media (max-width:640px){.ph h1{font-size:19px}.ph .acts{margin-left:0;width:100%}}
 .page{animation:fade .2s ease-out}
-@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+/* opacity only: a transform here leaves Safari painting stale copies of cards
+   after the content above them grows */
+@keyframes fade{from{opacity:0}to{opacity:1}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
 /* ── Grid ──────────────────────────────────────── */
@@ -132,7 +139,7 @@ svg.i-lg{width:22px;height:22px}
 @media (max-width:900px){.g3{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:720px){.g2,.g3,.g4{grid-template-columns:minmax(0,1fr)}}
 .charts{display:grid;gap:12px;grid-template-columns:minmax(0,1fr);margin-bottom:12px}
-@media (min-width:1100px){.charts{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (min-width:1100px){.charts{grid-template-columns:repeat(2,minmax(0,1fr))}.charts>.card:last-child:nth-child(odd){grid-column:1/-1}}
 
 /* ── Cards ─────────────────────────────────────── */
 .card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r-lg);padding:16px;box-shadow:var(--sh1);min-width:0}
@@ -192,6 +199,7 @@ svg.i-lg{width:22px;height:22px}
 [data-theme] .seg button[aria-pressed="true"]{outline:1px solid var(--bd)}
 @media (max-width:1023px){.seg button{min-height:38px;padding:0 14px}}
 .seg-ic button{padding:0 10px}
+@media (max-width:640px){.seg-fill{width:100%}.seg-fill button{flex:1;padding:0 6px}}
 
 /* switch */
 .sw{display:flex;align-items:flex-start;gap:12px;width:100%;text-align:left;padding:10px 0;min-height:44px}
@@ -232,8 +240,10 @@ textarea.in{min-height:120px;resize:vertical;line-height:1.5}
 .ban-i{background:var(--ac-bg);border-color:var(--ac-bd)}
 .ban-i>svg.i{color:var(--ac)}
 @media (max-width:640px){.ban{flex-wrap:wrap}.ban .acts{margin-left:30px;width:100%}}
-.pending{position:sticky;top:calc(var(--top-h) + var(--sat) + 8px);z-index:20;box-shadow:var(--sh2)}
-@media (min-width:1024px){.pending{top:12px}}
+/* sticky, so it needs an opaque fill: the tint alone let scrolled content show through */
+.pending{background:linear-gradient(var(--or-bg),var(--or-bg)),var(--sf)}
+/* on phones it would cover a quarter of the screen, so it only sticks on desktop */
+@media (min-width:1024px){.pending{position:sticky;top:12px;z-index:20;box-shadow:var(--sh2)}}
 
 /* ── Status bits ───────────────────────────────── */
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--tx3);flex-shrink:0}

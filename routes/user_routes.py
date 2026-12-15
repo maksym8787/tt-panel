@@ -2,6 +2,7 @@ import asyncio
 import csv
 import json
 import io
+from config import PLACEHOLDER_USER
 from datetime import datetime
 
 from fastapi import HTTPException, Request
@@ -20,7 +21,8 @@ MAX_PASSWORD_LEN = 128
 
 
 def _valid_username(name: str) -> bool:
-    return bool(USERNAME_RE.match(name or ""))
+    # the placeholder would become a working account the panel never shows
+    return bool(USERNAME_RE.match(name or "")) and name != PLACEHOLDER_USER
 
 
 def _csv_safe(value):

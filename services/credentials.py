@@ -46,7 +46,19 @@ def _parse_toml_stdlib(path: Path) -> list:
 
 
 def _toml_escape(s):
-    return str(s).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+    # Every control character must be escaped, or the file no longer parses
+    # and the endpoint cannot start (TOML basic strings forbid them raw).
+    out = []
+    for ch in str(s):
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ord(ch) < 0x20 or ord(ch) == 0x7f:
+            out.append("\\u%04x" % ord(ch))
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _normalize_client(c):

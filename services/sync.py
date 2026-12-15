@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import ssl
@@ -39,6 +40,7 @@ MASS_DELETE_SHARE = 0.5
 # along but is informational, and is never a reason to rewrite anything.
 FIELDS = ("p", "e", "n")
 _USER_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,64}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _nonces = {}
 _nonce_lock = threading.Lock()
@@ -154,6 +156,16 @@ def _set_paused(reason):
     update_panel_db(_m)
 
 
+def pause_for_rollback():
+    """A rollback put back an older credentials.toml. Accounts missing from it
+    must not be pushed to peers as deletions, so sync stops until the admin
+    resumes it. Resuming starts over from the peers' copies, which brings the
+    lost accounts back."""
+    if cluster_settings().get("sync_enabled"):
+        _set_paused("rollback")
+        logger.warning("Sync paused: credentials were rolled back")
+
+
 def _reconcile(db, clients, now):
     """Bring the records in line with the accounts on disk (changes made here,
     in the panel or by hand). Returns the updated records, or None when a mass
@@ -228,10 +240,16 @@ def export_state():
 def _valid_record(u, r):
     if not isinstance(u, str) or not _USER_RE.match(u) or u == config.PLACEHOLDER_USER:
         return False
-    if not isinstance(r, dict) or not isinstance(r.get("t", 0), (int, float)):
+    if not isinstance(r, dict):
+        return False
+    t = r.get("t", 0)
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) \
+            or t < 0 or t > time.time() + SIG_WINDOW:
         return False
     if r.get("d"):
         return True
+    if isinstance(r.get("p"), str) and _CTRL_RE.search(r["p"]):
+        return False
     return isinstance(r.get("p"), str) and 0 < len(r["p"]) <= 128 and isinstance(r.get("e", True), bool) \
         and isinstance(r.get("c", ""), str) and isinstance(r.get("n", ""), str) and len(r.get("n", "")) <= 200
 
@@ -254,6 +272,7 @@ def merge(remote: dict, source: str):
         def _eff(r):
             return None if (r is None or r.get("d")) else tuple(r.get(f) for f in FIELDS)
         before = {u: _eff(r) for u, r in st.items()}
+        before_full = {u: dict(r) for u, r in st.items()}
         for u, r in incoming.items():
             if _newer(r, st.get(u)):
                 st[u] = {k: r[k] for k in ("p", "e", "c", "n", "t", "by", "d") if k in r}
@@ -267,6 +286,9 @@ def merge(remote: dict, source: str):
             logger.error("Sync paused: %s wants to delete %d of %d accounts", source, len(to_delete), len(active_before))
             _set_paused("remote_mass_delete:" + source)
             return []
+        def _cred(r):
+            return None if (r is None or r.get("d")) else (r.get("p"), r.get("e", True))
+        creds_changed = [u for u in changed if _cred(st.get(u)) != _cred(before_full.get(u))]
         order = [c["username"] for c in clients]
         rows = []
         for u in order + sorted(u for u in st if u not in order):
@@ -274,8 +296,11 @@ def merge(remote: dict, source: str):
             if r and not r.get("d"):
                 rows.append({"username": u, "password": r["p"], "enabled": r.get("e", True),
                              "created_at": r.get("c", "")})
+        # Credentials first: if writing fails, the saved state must not claim
+        # accounts that are not on disk, or the next reconcile tombstones them.
+        if creds_changed:
+            write_credentials(rows)
         _save_state(st)
-        write_credentials(rows)
 
         def _notes(d):
             notes = d.setdefault("user_notes", {})
@@ -287,7 +312,8 @@ def merge(remote: dict, source: str):
                     notes[u] = r["n"]
         update_panel_db(_notes)
     logger.info("sync: %d account(s) updated from %s: %s", len(changed), source, ", ".join(changed[:10]))
-    schedule_reload("sync:%s" % source)
+    if creds_changed:  # a changed note alone needs no restart
+        schedule_reload("sync:%s" % source)
     return changed
 
 

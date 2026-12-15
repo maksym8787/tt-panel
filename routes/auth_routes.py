@@ -1,4 +1,5 @@
 import asyncio
+import time
 import secrets
 
 from fastapi import HTTPException, Request
@@ -198,6 +199,24 @@ async def revoke(request: Request):
     return {"ok": True, "removed": removed}
 
 
+# Signed-in actions that re-check the admin password. A stolen session must not
+# turn into an unlimited password oracle: 5 wrong answers per 5 minutes.
+_reauth_failures = []
+REAUTH_MAX, REAUTH_WINDOW = 5, 300
+
+
+def _reauth_check():
+    now = time.time()
+    _reauth_failures[:] = [t for t in _reauth_failures if now - t < REAUTH_WINDOW]
+    if len(_reauth_failures) >= REAUTH_MAX:
+        raise HTTPException(429, "Too many wrong attempts, try again in a few minutes")
+
+
+def _reauth_failed(msg):
+    _reauth_failures.append(time.time())
+    raise HTTPException(401, msg)
+
+
 @app.post("/api/change-password")
 async def change_admin_password(request: Request):
     await require_auth(request)
@@ -206,11 +225,12 @@ async def change_admin_password(request: Request):
     pw = body.get("password", "")
     if len(pw) < MIN_PASSWORD_LEN:
         raise HTTPException(400, "Password must be at least %d characters" % MIN_PASSWORD_LEN)
+    _reauth_check()
     db = await asyncio.to_thread(load_panel_db)
     stored = db.get("admin_password_hash", "")
     # Always required: a stolen session must not be enough to lock the owner out.
     if not stored or not await asyncio.to_thread(verify_password, current, stored):
-        raise HTTPException(401, "Current password is wrong")
+        _reauth_failed("Current password is wrong")
     new_hash = await asyncio.to_thread(hash_password, pw)
 
     def _mutate(d):
@@ -275,12 +295,13 @@ async def totp_enable(request: Request):
 async def totp_disable(request: Request):
     await require_auth(request)
     body = await request.json()
+    _reauth_check()
     db = await asyncio.to_thread(load_panel_db)
     if not await asyncio.to_thread(verify_password, str(body.get("password", "")), db.get("admin_password_hash", "")):
-        raise HTTPException(401, "Wrong password or code")
+        _reauth_failed("Wrong password or code")
     t = db.get("totp") or {}
     if totp_enabled(db) and totp_match(t.get("secret", ""), body.get("code", ""), t.get("last_step")) is None:
-        raise HTTPException(401, "Wrong password or code")
+        _reauth_failed("Wrong password or code")
 
     def _mutate(d):
         d.pop("totp", None)

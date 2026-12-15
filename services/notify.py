@@ -4,6 +4,7 @@ Conditions are evaluated on the collector thread. Each alert has a key and only
 fires on a state change (ok -> problem), with a re-notify interval so a lasting
 problem reminds without spamming. Recovery sends one "resolved" message.
 """
+import html
 import json
 import time
 import urllib.error
@@ -98,7 +99,8 @@ def _fire(key, title, body, cfg):
     if st and now - st.get("sent", 0) < RENOTIFY_SECS:
         return
     host = _hostname()
-    ok, err = send_message("⚠️ <b>%s</b>\n%s\n\n<i>%s</i>" % (title, body, host), cfg)
+    esc = html.escape
+    ok, err = send_message("⚠️ <b>%s</b>\n%s\n\n<i>%s</i>" % (esc(title), esc(body), esc(host)), cfg)
     if ok:
         _set_alert_state(key, {"sent": now})
         logger.info("Alert sent: %s", key)
@@ -110,7 +112,7 @@ def _resolve(key, title, cfg):
     if not _alert_state().get(key):
         return
     _set_alert_state(key, None)
-    send_message("✅ <b>%s</b>\n\n<i>%s</i>" % (title, _hostname()), cfg)
+    send_message("✅ <b>%s</b>\n\n<i>%s</i>" % (html.escape(title), html.escape(_hostname())), cfg)
     logger.info("Alert resolved: %s", key)
 
 
@@ -249,8 +251,7 @@ def notify_event(key: str, title: str, body: str):
     cfg = get_settings()
     if not cfg.get("enabled"):
         return
-    _fire(key, title, body, cfg)
-    _set_alert_state(key, {"sent": time.time()})
+    _fire(key, title, body, cfg)  # records the send only if it went through
 
 
 def notify_login_lockout(ip: str, seconds: int):
@@ -260,5 +261,5 @@ def notify_login_lockout(ip: str, seconds: int):
         return
     mins = max(1, seconds // 60)
     _fire("lockout_%s" % ip, "Panel login blocked",
-          "IP <code>%s</code> was blocked for %d min after repeated failed logins."
+          "IP %s was blocked for %d min after repeated failed logins."
           % (ip, mins), cfg)

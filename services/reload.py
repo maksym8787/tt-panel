@@ -273,22 +273,34 @@ def _journal_tail(n=6) -> str:
         return ""
 
 
-def snapshot_last_good():
+def snapshot_last_good(staged=None):
+    """Record the files the running service was started with. `staged` is a
+    dict of name -> bytes captured before the restart, so a file edited while
+    the health check ran is not promoted untested."""
     try:
         LAST_GOOD_DIR.mkdir(mode=0o700, exist_ok=True)
         for f in CONFIG_FILES:
-            if f.exists():
-                shutil.copy2(str(f), str(LAST_GOOD_DIR / f.name))
-                os.chmod(str(LAST_GOOD_DIR / f.name), 0o600)
+            dst = LAST_GOOD_DIR / f.name
+            if staged is not None:
+                if f.name in staged:
+                    tmp = dst.with_suffix(".tmp")
+                    tmp.write_bytes(staged[f.name])
+                    os.chmod(str(tmp), 0o600)
+                    os.replace(str(tmp), str(dst))
+            elif f.exists():
+                shutil.copy2(str(f), str(dst))
+                os.chmod(str(dst), 0o600)
+        # copy2 keeps the sources' mtimes; this marks when the snapshot was taken
+        (LAST_GOOD_DIR / ".stamp").touch()
     except OSError as e:
         logger.warning("Could not save last-good config: %s", e)
 
 
-def _restore_last_good() -> bool:
+def _restore_last_good(files=CONFIG_FILES) -> bool:
     if not LAST_GOOD_DIR.is_dir():
         return False
     restored = False
-    for f in CONFIG_FILES:
+    for f in files:
         good = LAST_GOOD_DIR / f.name
         if not good.exists():
             continue
@@ -317,15 +329,32 @@ def restart_safely():
     if err:
         logger.error("Not restarting, config invalid: %s", err)
         return False, err, False
+    staged = {}
+    for f in CONFIG_FILES:
+        try:
+            staged[f.name] = f.read_bytes()
+        except OSError:
+            pass
     ok, out = _systemctl("restart", "trusttunnel")
     if ok and _wait_healthy():
-        snapshot_last_good()
+        snapshot_last_good(staged)
         return True, "", False
     failure = out or _journal_tail() or "service did not stay up"
     logger.error("Endpoint failed after restart: %s", failure)
-    if _restore_last_good():
+    # Roll back in two steps. Accounts are restored only if the other files
+    # were not enough: a lost account would also be deleted cluster-wide.
+    steps = [tuple(f for f in CONFIG_FILES if f != CREDS_TOML), (CREDS_TOML,)]
+    for i, files in enumerate(steps):
+        if not _restore_last_good(files):
+            continue
         _systemctl("restart", "trusttunnel")
         if _wait_healthy():
+            if CREDS_TOML in files:
+                try:
+                    from services.sync import pause_for_rollback
+                    pause_for_rollback()
+                except Exception as e:
+                    logger.warning("Could not pause sync after rollback: %s", e)
             logger.warning("Rolled back to the last working configuration")
             try:
                 from services.notify import notify_event
@@ -367,11 +396,43 @@ def safe_sighup():
 
 # ── scheduling ────────────────────────────────────────────────
 
+def _matches_last_good() -> bool:
+    """True when every config file is byte-identical to the copy the running
+    service was last started with, e.g. a user added and then deleted."""
+    if not LAST_GOOD_DIR.is_dir():
+        return False
+    state, pid = service_state()
+    if state != "active" or pid in ("", "0"):
+        return False
+    try:
+        # The snapshot must be newer than the running process; a restart done
+        # outside the panel (shell, reboot after manual edits) makes it stale.
+        started = os.stat("/proc/%s" % pid).st_mtime
+        if (LAST_GOOD_DIR / ".stamp").stat().st_mtime < started:
+            return False
+        for f in CONFIG_FILES:
+            good = LAST_GOOD_DIR / f.name
+            if f.exists() != good.exists():
+                return False
+            if f.exists() and f.read_bytes() != good.read_bytes():
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _apply(reason):
     global _last_reload_ok, _last_reload_error, _last_failed_apply
     with _apply_lock:
         pending = _take_pending()
         detail = pending.get("detail", "")
+        # Automatic applies skip a restart that would change nothing. A log
+        # level change lives outside the config files, so it always restarts.
+        if reason in ("config_change", "night_window") and "log_level:" not in detail \
+                and _matches_last_good():
+            logger.info("Pending changes cancel out (%s); no restart needed", detail)
+            _last_reload_ok, _last_reload_error = True, ""
+            return {"ok": True, "error": "", "rolled_back": False, "noop": True}
         ok, err, rolled = restart_safely()
         _last_reload_ok = ok
         _last_reload_error = err

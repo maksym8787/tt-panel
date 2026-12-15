@@ -46,3 +46,16 @@ def test_header_body_rejects_missing_chunk():
     import pytest
     with pytest.raises(ValueError):
         _assemble([(b"x-tt-b", b"2"), (b"x-tt-b0", b"YWJj")])
+
+
+def test_control_characters_in_passwords_round_trip(tt_dir):
+    import tomllib
+    from services.credentials import _toml_escape
+    pw = 'a\x01b\x7fc"d\\e\nf\tg'
+    doc = 'password = "%s"\n' % _toml_escape(pw)
+    assert tomllib.loads(doc)["password"] == pw
+
+
+def test_placeholder_is_not_a_valid_username():
+    from routes.user_routes import _valid_username
+    assert _valid_username("alice") and not _valid_username("__no_users__")

@@ -127,3 +127,24 @@ def test_signature_round_trip(world, monkeypatch):
     a.db["cluster"]["key"] = "x" * 43
     hdrs3 = sync.sign_headers("k" * 43, "/api/sync/state")
     assert sync.verify_request(Req(hdrs3), "/api/sync/state") is None       # wrong key
+
+
+def test_note_change_does_not_restart_peers(world, monkeypatch):
+    a, b = Server("a", {"x": "px"}), Server("b", {"x": "px"})
+    exchange(world, a, b)
+    exchange(world, b, a)
+    clock = [sync.time.time() + 10]
+    monkeypatch.setattr(sync.time, "time", lambda: clock[0])
+    a.db["user_notes"] = {"x": "laptop"}
+    assert exchange(world, a, b) == ["x"]
+    assert b.db["user_notes"] == {"x": "laptop"}
+    assert not b.reloads, "a note is not in credentials.toml"
+
+
+def test_future_and_infinite_timestamps_are_rejected(world):
+    b = Server("b", {"x": "px"})
+    world(b)
+    bad = {"x": {"p": "evil", "e": True, "t": float("inf")}, "y": {"p": "py", "t": sync.time.time() + 86400},
+           "z": {"p": "a\x01b", "t": 1}}
+    assert sync.merge(bad, "evil") == []
+    assert {c["username"]: c["password"] for c in b.clients} == {"x": "px"}

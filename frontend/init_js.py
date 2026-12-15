@@ -10,7 +10,7 @@ function renderLogs(){
       btn(t('refresh'),{icon:'refresh',icOnly:true,onClick:act(function(){return loadLogs()})}),
       btn(t('copy'),{icon:'copy',icOnly:true,onClick:function(){copyText(rows.map(function(x){return x.t}).join('\n'))}})]),
     h('div',{className:'row-w',style:{marginBottom:'10px'}},
-      seg(lv,S.logLevel,function(v){S.logLevel=v;loadLogs()},t('log_level')),
+      seg(lv,S.logLevel,function(v){S.logLevel=v;loadLogs()},t('log_level'),'seg-fill'),
       h('div',{className:'in-w grow',style:{minWidth:'180px'}},ic('search'),h('input',{className:'in',type:'search',id:'log-q',placeholder:t('log_search'),'aria-label':t('log_search'),value:S.logQ,
         onInput:function(e){S.logQ=e.target.value;clearTimeout(_logQTimer);_logQTimer=setTimeout(function(){loadLogs(true)},350)}})),
       h('select',{className:'in',style:{width:'auto'},'aria-label':t('log_lines'),value:String(S.logLines),onChange:function(e){S.logLines=parseInt(e.target.value,10);loadLogs()}},
@@ -73,7 +73,7 @@ function renderModal(){
       pwField('np','md-np',t('new_password')),
       mFoot(btn(t('cancel'),{onClick:closeModal}),btn(t('change'),{kind:'p',id:'md-ok',onClick:act(async function(){
         if(!dv('np')){toast(t('password')+': '+t('required'),true);return}
-        await api('/users/'+enc(m.u),{method:'PUT',json:{password:dv('np')}});S.modal={t:'pw',u:m.u,p:dv('np')};toast(t('changed'));R();_afterChange()})}))];
+        await api('/users/'+enc(m.u),{method:'PUT',json:{password:dv('np')}});S.modal={t:'pw',u:m.u,p:dv('np').trim()};toast(t('changed'));R();_afterChange()})}))];
   }else if(m.t==='note'){
     c=[mHead(tf('note_for_n',{u:m.u})),
       fld(null,mIn('note',{tag:'textarea',className:'in',id:'md-note',maxLength:'200',placeholder:t('note_placeholder'),style:{minHeight:'90px'}}),t('note_hint'),'md-note'),

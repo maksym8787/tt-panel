@@ -11,7 +11,9 @@ function baseOpts(o){
     plugins:{legend:{display:o.legend!==false,align:'end',labels:{color:tx2,font:{family:font,size:12},boxWidth:8,boxHeight:8,usePointStyle:true,padding:14}},
       tooltip:{backgroundColor:sf,borderColor:bd,borderWidth:1,titleColor:tx,bodyColor:tx2,titleFont:{family:font,size:12,weight:'600'},bodyFont:{family:mono,size:12},padding:10,cornerRadius:10,boxPadding:4,
         callbacks:o.tooltipLabel?{label:o.tooltipLabel}:{}}},
-    scales:{x:{ticks:{color:tick,font:{family:mono,size:11},maxTicksLimit:o.xTicks||7,maxRotation:0,autoSkip:true},grid:{display:false},border:{display:false}},
+    scales:{x:{ticks:{color:tick,font:{family:mono,size:11},maxTicksLimit:o.xTicks||7,maxRotation:0,autoSkip:true,autoSkipPadding:14,
+      // multi-day ranges: the axis shows the date, the tooltip keeps the hour
+      callback:function(v){var l=String(this.getLabelForValue(v));return S.monPeriod>24?l.split(' ')[0]:l}},grid:{display:false},border:{display:false}},
       y:{beginAtZero:true,ticks:{color:tick,font:{family:mono,size:11},maxTicksLimit:5,callback:o.yCallback||undefined},grid:{color:grid},border:{display:false}}}};
   if(o.y1)opts.scales.y1={position:'right',beginAtZero:true,ticks:{color:tick,font:{family:mono,size:11},maxTicksLimit:5,callback:o.y1Callback||undefined},grid:{display:false},border:{display:false}};
   return opts}

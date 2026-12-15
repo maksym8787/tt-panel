@@ -154,7 +154,7 @@ function renderClusterCard(){
           h('div',{className:'hint'},r.h.checked?(up?tf('peer_up',{ms:r.h.ms}):tf('peer_down',{e:r.h.error||''})):t('peer_not_checked'),
             c.sync_enabled?(' · '+(r.s.checked?(syncOk?tf('peer_synced',{t:ago(r.s.last_ok),n:r.s.accounts}):tf('peer_sync_err',{e:r.s.error})):t('peer_not_synced'))):'')))})):null,
     h('div',{className:'sec-h',style:{margin:'14px 0 2px'}},t('sync_t')),
-    c.paused?banner('e','alert',[h('b',null,t('sync_paused')),' ',t(c.paused.indexOf('remote')===0?'sync_paused_remote':'sync_paused_local')],[btn(t('sync_resume'),{sm:true,onClick:function(){confirmModal({title:t('sync_resume'),msg:t('sync_resume_d'),ok:t('sync_resume'),danger:true,onOk:async function(){await api('/cluster/resume',{method:'POST'});S.modal=null;await reloadCluster();toast(t('saved'))}})}})]):null,
+    c.paused?banner('e','alert',[h('b',null,t('sync_paused')),' ',t(c.paused.indexOf('remote')===0?'sync_paused_remote':c.paused==='rollback'?'sync_paused_rollback':'sync_paused_local')],[btn(t('sync_resume'),{sm:true,onClick:function(){confirmModal({title:t('sync_resume'),msg:t('sync_resume_d'),ok:t('sync_resume'),danger:true,onOk:async function(){await api('/cluster/resume',{method:'POST'});S.modal=null;await reloadCluster();toast(t('saved'))}})}})]):null,
     sw(c.sync_enabled,function(v){
       if(v&&!c.key_set){toast(t('sync_need_key'),true);return}
       var go_=function(){return api('/cluster',{method:'PUT',json:{sync_enabled:v}}).then(reloadCluster)};

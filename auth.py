@@ -158,7 +158,13 @@ def _load_unlocked():
             _panel_cache = data
             _panel_mtime = mt
             return data
-        except (json.JSONDecodeError, ValueError, OSError) as e:
+        except OSError:
+            # A read error (EMFILE, EIO) says nothing about the contents:
+            # never mark the file corrupt and lock setup over it.
+            if _panel_cache is not None:
+                return _panel_cache
+            raise
+        except (json.JSONDecodeError, ValueError) as e:
             _mark_corrupt(type(e).__name__)
     return _default_panel
 
